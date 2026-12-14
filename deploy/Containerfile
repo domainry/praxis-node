@@ -1,16 +1,15 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential cmake libssl-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1.99-alpine AS builder
+RUN apk add --no-cache musl-dev pkgconf openssl-dev openssl-libs-static cmake build-base
 WORKDIR /build/praxis-node
 COPY . .
-RUN cargo build --locked --release
+RUN TARGET="$(rustc -vV | sed -n 's/^host: //p')" \
+    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release --target "$TARGET" \
+    && install -D -m 0755 "target/${TARGET}/release/praxis-node" /out/praxis-node
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl docker.io \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /build/praxis-node/target/release/praxis-node /usr/local/bin/praxis-node
+FROM cgr.dev/chainguard/wolfi-base@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
+RUN apk add --no-cache ca-certificates-bundle curl docker-cli nftables
+COPY --from=builder /out/praxis-node /usr/local/bin/praxis-node
+COPY --chmod=0755 deploy/runtime-firewall.sh /usr/local/libexec/praxis-runtime-firewall
 ENTRYPOINT ["/usr/local/bin/praxis-node"]
 

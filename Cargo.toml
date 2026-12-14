@@ -2,7 +2,7 @@
 name = "praxis-node"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 license = "Apache-2.0"
 description = "Praxis node runtime service"
 repository = "https://github.com/domainry/praxis-node"
@@ -19,15 +19,15 @@ futures-util = "0.3"
 getrandom = "0.4"
 hmac = "0.12"
 libc = "0.2"
-praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "9.0.1", rev = "9f02ae9" }
+praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "9.6.0", rev = "874992798d82fd13dc0118d3aff0501ae3a2c965" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki"] }
 subtle = "2.6.1"
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-rusqlite = { version = "0.10", features = ["bundled"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1.44"

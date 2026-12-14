@@ -43,7 +43,7 @@ pub fn prepare_private_directory(path: &Path, label: &str) -> Result<()> {
 }
 
 pub fn read_private_string(path: &Path, label: &str, limit: usize) -> Result<Zeroizing<String>> {
-    let mut bytes = read_file(path, label, limit, true)?;
+    let mut bytes = read_file(path, label, limit, true, false)?;
     std::str::from_utf8(&bytes).with_context(|| format!("{label} must be UTF-8"))?;
     let text = String::from_utf8(std::mem::take(&mut bytes))
         .expect("private file UTF-8 was validated before conversion");
@@ -51,7 +51,12 @@ pub fn read_private_string(path: &Path, label: &str, limit: usize) -> Result<Zer
 }
 
 pub fn read_public_bytes(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = read_file(path, label, limit, false)?;
+    let mut bytes = read_file(path, label, limit, false, false)?;
+    Ok(std::mem::take(&mut bytes))
+}
+
+pub fn read_root_owned_public_bytes(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = read_file(path, label, limit, false, true)?;
     Ok(std::mem::take(&mut bytes))
 }
 
@@ -156,9 +161,15 @@ fn replace_windows_file(path: &Path, replacement: &Path, label: &str) -> Result<
     .with_context(|| format!("replace {label}"))
 }
 
-fn read_file(path: &Path, label: &str, limit: usize, private: bool) -> Result<Zeroizing<Vec<u8>>> {
+fn read_file(
+    path: &Path,
+    label: &str,
+    limit: usize,
+    private: bool,
+    root_owned: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(limit > 0, "{label} size limit must be positive");
-    let parent_before = validated_parent_metadata(path, label)?;
+    let parent_before = validated_parent_metadata_with_owner(path, label, root_owned)?;
     #[cfg(windows)]
     let parent_identity_before =
         windows_path_snapshot(path.parent().unwrap_or_else(|| Path::new(".")), true)?;
@@ -168,7 +179,7 @@ fn read_file(path: &Path, label: &str, limit: usize, private: bool) -> Result<Ze
         !path_metadata.file_type().is_symlink(),
         "{label} must not be a symbolic link"
     );
-    validate_metadata(&path_metadata, label, private)?;
+    validate_metadata_with_owner(&path_metadata, label, private, root_owned)?;
     #[cfg(windows)]
     let path_identity_before = windows_path_snapshot(path, false)?;
 
@@ -189,7 +200,7 @@ fn read_file(path: &Path, label: &str, limit: usize, private: bool) -> Result<Ze
         .open(path)
         .with_context(|| format!("open {label}"))?;
     let opened_metadata = file.metadata()?;
-    validate_metadata(&opened_metadata, label, private)?;
+    validate_metadata_with_owner(&opened_metadata, label, private, root_owned)?;
     ensure_same_file(&path_metadata, &opened_metadata, label)?;
     #[cfg(windows)]
     let opened_identity = {
@@ -213,7 +224,7 @@ fn read_file(path: &Path, label: &str, limit: usize, private: bool) -> Result<Ze
     ensure!(bytes.len() <= limit, "{label} exceeds {limit} bytes");
 
     let opened_after = file.metadata()?;
-    validate_metadata(&opened_after, label, private)?;
+    validate_metadata_with_owner(&opened_after, label, private, root_owned)?;
     ensure_same_file(&opened_metadata, &opened_after, label)?;
     let path_after = std::fs::symlink_metadata(path)
         .with_context(|| format!("{label} became unavailable while reading"))?;
@@ -221,9 +232,9 @@ fn read_file(path: &Path, label: &str, limit: usize, private: bool) -> Result<Ze
         !path_after.file_type().is_symlink(),
         "{label} changed to a symbolic link while reading"
     );
-    validate_metadata(&path_after, label, private)?;
+    validate_metadata_with_owner(&path_after, label, private, root_owned)?;
     ensure_same_file(&opened_after, &path_after, label)?;
-    let parent_after = validated_parent_metadata(path, label)?;
+    let parent_after = validated_parent_metadata_with_owner(path, label, root_owned)?;
     ensure_same_file(&parent_before, &parent_after, label)?;
     #[cfg(windows)]
     {
@@ -241,6 +252,14 @@ fn read_file(path: &Path, label: &str, limit: usize, private: bool) -> Result<Ze
 }
 
 fn validated_parent_metadata(path: &Path, label: &str) -> Result<Metadata> {
+    validated_parent_metadata_with_owner(path, label, false)
+}
+
+fn validated_parent_metadata_with_owner(
+    path: &Path,
+    label: &str,
+    root_owned: bool,
+) -> Result<Metadata> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let metadata = std::fs::symlink_metadata(parent)
         .with_context(|| format!("{label} directory is unavailable"))?;
@@ -251,12 +270,18 @@ fn validated_parent_metadata(path: &Path, label: &str) -> Result<Metadata> {
     ensure!(metadata.is_dir(), "{label} parent must be a directory");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         ensure!(
             metadata.permissions().mode() & 0o022 == 0,
             "{label} directory must not be writable by group or others"
         );
+        ensure!(
+            !root_owned || metadata.uid() == 0 && metadata.gid() == 0,
+            "{label} directory must be owned by root"
+        );
     }
+    #[cfg(not(unix))]
+    let _ = root_owned;
     Ok(metadata)
 }
 
@@ -278,6 +303,15 @@ fn validate_private_directory_metadata(metadata: &Metadata, label: &str) -> Resu
 }
 
 fn validate_metadata(metadata: &Metadata, label: &str, private: bool) -> Result<()> {
+    validate_metadata_with_owner(metadata, label, private, false)
+}
+
+fn validate_metadata_with_owner(
+    metadata: &Metadata,
+    label: &str,
+    private: bool,
+    root_owned: bool,
+) -> Result<()> {
     ensure!(metadata.is_file(), "{label} path must be a regular file");
     #[cfg(unix)]
     {
@@ -287,9 +321,13 @@ fn validate_metadata(metadata: &Metadata, label: &str, private: bool) -> Result<
             metadata.nlink() == 1 && metadata.permissions().mode() & forbidden == 0,
             "{label} has unsafe permissions"
         );
+        ensure!(
+            !root_owned || metadata.uid() == 0 && metadata.gid() == 0,
+            "{label} must be owned by root"
+        );
     }
     #[cfg(not(unix))]
-    let _ = private;
+    let _ = (private, root_owned);
     Ok(())
 }
 

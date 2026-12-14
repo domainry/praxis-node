@@ -1,11 +1,13 @@
 use crate::capabilities;
 use crate::docker::{RuntimeCommandOutput, RuntimeDriver, RuntimeVolumeConfig};
-use crate::state::NodeStore;
+use crate::monitoring::{self, NodeMonitoring};
+use crate::state::{NodeOperationRecord, NodeStateRepository, OperationOutcome};
 use axum::extract::Request;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::header::{ACCEPT, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use praxis_protocol::{
@@ -38,21 +40,23 @@ impl LocalApiTokenDigest {
 
 #[derive(Clone)]
 pub struct AppState {
-    store: Arc<NodeStore>,
+    store: Arc<dyn NodeStateRepository>,
     driver: Arc<dyn RuntimeDriver>,
     data_dir: PathBuf,
     runtime_volume: Option<RuntimeVolumeConfig>,
     signed_message_admission: bool,
+    monitoring: Arc<NodeMonitoring>,
     command_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
     pub fn new(
-        store: Arc<NodeStore>,
+        store: Arc<dyn NodeStateRepository>,
         driver: Arc<dyn RuntimeDriver>,
         data_dir: PathBuf,
         runtime_volume: Option<RuntimeVolumeConfig>,
         signed_message_admission: bool,
+        monitoring: Arc<NodeMonitoring>,
     ) -> Self {
         Self {
             store,
@@ -60,6 +64,7 @@ impl AppState {
             data_dir,
             runtime_volume,
             signed_message_admission,
+            monitoring,
             command_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -82,16 +87,27 @@ struct RuntimeCommandResponse {
 }
 
 pub fn router(state: AppState, local_api_token: Zeroizing<String>) -> Router {
+    let token_digest = LocalApiTokenDigest::new(&local_api_token);
     let protected_routes = Router::new()
         .route("/v1/node", get(node))
         .route("/v1/runtime/command", post(runtime_command))
         .route_layer(axum::middleware::from_fn_with_state(
-            LocalApiTokenDigest::new(&local_api_token),
+            token_digest.clone(),
             authorize_local_api,
         ));
+    let monitoring_routes = Router::new()
+        .route(monitoring::METRICS_PATH, get(monitoring_metrics))
+        .route(monitoring::DESCRIPTOR_PATH, get(monitoring_descriptor))
+        .route(monitoring::SNAPSHOT_PATH, get(monitoring_snapshot))
+        .route_layer(axum::middleware::from_fn_with_state(
+            token_digest,
+            authorize_local_api,
+        ))
+        .route_layer(axum::middleware::from_fn(validate_monitoring_request));
     Router::new()
         .route("/health", get(health))
         .merge(protected_routes)
+        .merge(monitoring_routes)
         .with_state(state)
 }
 
@@ -111,6 +127,120 @@ async fn authorize_local_api(
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn validate_monitoring_request(request: Request, next: Next) -> Response {
+    let invalid = request.uri().query().is_some()
+        || [
+            "authorization",
+            "cookie",
+            "origin",
+            "referer",
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-tenant-id",
+            "x-domainry-tenant-id",
+            "x-praxis-tenant-id",
+            "x-user-id",
+            "x-domainry-user-id",
+            "x-principal-id",
+            "x-authorization-revision",
+            "dpop",
+            "idempotency-key",
+            "content-type",
+            "content-encoding",
+            "content-length",
+            "transfer-encoding",
+        ]
+        .iter()
+        .any(|name| request.headers().contains_key(*name));
+    let mut response = if invalid {
+        StatusCode::BAD_REQUEST.into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn monitoring_descriptor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<monitoring::ProtocolDescriptor>, StatusCode> {
+    require_json_accept(&headers)?;
+    Ok(Json(state.monitoring.descriptor()))
+}
+
+async fn monitoring_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<monitoring::ObservationEnvelope>, StatusCode> {
+    require_json_accept(&headers)?;
+    state
+        .monitoring
+        .snapshot(
+            state.store.as_ref(),
+            &state.data_dir,
+            state.runtime_volume.as_ref(),
+            state.signed_message_admission,
+        )
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn monitoring_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    if headers.get_all(ACCEPT).iter().count() > 1 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let snapshot = state
+        .monitoring
+        .snapshot(
+            state.store.as_ref(),
+            &state.data_dir,
+            state.runtime_volume.as_ref(),
+            state.signed_message_admission,
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((
+        [(
+            CONTENT_TYPE,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+        )],
+        monitoring::write_openmetrics(&snapshot),
+    ))
+}
+
+fn require_json_accept(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let mut values = headers.get_all(ACCEPT).iter();
+    let value = values.next().and_then(|value| value.to_str().ok());
+    if values.next().is_none()
+        && value.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::BAD_REQUEST)
+    }
 }
 
 async fn node(State(state): State<AppState>) -> Result<Json<NodeSnapshot>, (StatusCode, String)> {
@@ -146,15 +276,63 @@ async fn runtime_command(
 ) -> Result<Json<RuntimeCommandResponse>, (StatusCode, String)> {
     let _guard = state.command_lock.lock().await;
     let command_id = command_id(&command).clone();
-    let RuntimeCommandOutput { runtime, endpoint } =
-        state.driver.execute(command).await.map_err(bad_request)?;
-    Ok(Json(RuntimeCommandResponse {
-        result: RuntimeCommandResult {
-            command_id,
-            runtime,
-        },
-        endpoint,
-    }))
+    let kind = lifecycle_command_kind(&command);
+    let result = state.driver.execute(command).await;
+    let now = praxis_protocol::UnixMillis(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64,
+    );
+    match result {
+        Ok(RuntimeCommandOutput { runtime, endpoint }) => {
+            let _ = state
+                .store
+                .record_operation(&NodeOperationRecord {
+                    operation_id: format!("op_{}", uuid::Uuid::now_v7().simple()),
+                    command_id: Some(command_id.clone()),
+                    runtime_id: Some(runtime.runtime_id.clone()),
+                    runtime_owner_key: Some(runtime.runtime_owner_key.clone()),
+                    operation_kind: kind.to_owned(),
+                    outcome: OperationOutcome::Succeeded,
+                    recorded_at: now,
+                })
+                .await;
+            Ok(Json(RuntimeCommandResponse {
+                result: RuntimeCommandResult {
+                    command_id,
+                    runtime,
+                },
+                endpoint,
+            }))
+        }
+        Err(error) => {
+            let _ = state
+                .store
+                .record_operation(&NodeOperationRecord {
+                    operation_id: format!("op_{}", uuid::Uuid::now_v7().simple()),
+                    command_id: Some(command_id),
+                    runtime_id: None,
+                    runtime_owner_key: None,
+                    operation_kind: kind.to_owned(),
+                    outcome: OperationOutcome::Failed,
+                    recorded_at: now,
+                })
+                .await;
+            Err(bad_request(error))
+        }
+    }
+}
+
+fn lifecycle_command_kind(command: &RuntimeLifecycleCommand) -> &'static str {
+    match command {
+        RuntimeLifecycleCommand::Create(_) => "runtime.create",
+        RuntimeLifecycleCommand::Start(_) => "runtime.start",
+        RuntimeLifecycleCommand::Renew(_) => "runtime.renew",
+        RuntimeLifecycleCommand::Stop(_) => "runtime.stop",
+        RuntimeLifecycleCommand::Delete(_) => "runtime.delete",
+        RuntimeLifecycleCommand::Inspect(_) => "runtime.inspect",
+    }
 }
 
 fn command_id(command: &RuntimeLifecycleCommand) -> &CommandId {
@@ -168,18 +346,21 @@ fn command_id(command: &RuntimeLifecycleCommand) -> &CommandId {
     }
 }
 
-fn bad_request(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::BAD_REQUEST, error.to_string())
+fn bad_request(_error: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, "node_request_invalid".to_owned())
 }
 
-fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+fn internal_error(_error: impl std::fmt::Display) -> (StatusCode, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "node_unavailable".to_owned(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::LocalApiTokenDigest;
-    use super::{LOCAL_API_TOKEN_HEADER, authorize_local_api};
+    use super::{LOCAL_API_TOKEN_HEADER, authorize_local_api, validate_monitoring_request};
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -193,6 +374,16 @@ mod tests {
                 LocalApiTokenDigest::new("local-secret"),
                 authorize_local_api,
             ))
+    }
+
+    fn monitoring_router() -> Router {
+        Router::new()
+            .route("/metrics", get(|| async { "safe" }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                LocalApiTokenDigest::new("local-secret"),
+                authorize_local_api,
+            ))
+            .route_layer(axum::middleware::from_fn(validate_monitoring_request))
     }
 
     #[tokio::test]
@@ -245,5 +436,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authorized.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn monitoring_route_rejects_caller_authored_scope_and_sets_security_headers() {
+        for (name, value) in [
+            ("x-praxis-tenant-id", "tenant-attacker"),
+            ("x-user-id", "user-attacker"),
+            ("authorization", "Bearer attacker"),
+            ("origin", "https://attacker.example"),
+        ] {
+            let response = monitoring_router()
+                .oneshot(
+                    Request::get("/metrics")
+                        .header(LOCAL_API_TOKEN_HEADER, "local-secret")
+                        .header(name, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        }
+
+        let query = monitoring_router()
+            .oneshot(
+                Request::get("/metrics?tenant_id=tenant-attacker")
+                    .header(LOCAL_API_TOKEN_HEADER, "local-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(query.status(), StatusCode::BAD_REQUEST);
+
+        let authorized = monitoring_router()
+            .oneshot(
+                Request::get("/metrics")
+                    .header(LOCAL_API_TOKEN_HEADER, "local-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), StatusCode::OK);
+        assert_eq!(
+            authorized.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
     }
 }

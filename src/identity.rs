@@ -148,7 +148,7 @@ impl NodeSigningIdentity {
         let signing_input = format!("{encoded_header}.{encoded_payload}");
         Ok(format!(
             "{signing_input}.{}",
-            self.sign(&signing_input.as_bytes())
+            self.sign(signing_input.as_bytes())
         ))
     }
 }

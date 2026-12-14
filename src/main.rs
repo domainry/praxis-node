@@ -4,12 +4,18 @@ mod artifact_upload;
 mod capabilities;
 mod control;
 mod control_commands;
+mod database;
 mod docker;
 mod egress;
+mod egress_security;
+mod host_firewall;
 mod host_power;
 mod identity;
+mod monitoring;
+mod network_policy;
 mod relay;
 mod runtime_gateway;
+mod runtime_proxy;
 mod secure_file;
 mod state;
 
@@ -19,6 +25,7 @@ use praxis_protocol::NodePlacement;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 const NODE_PORT: u16 = 31888;
@@ -30,6 +37,8 @@ struct Args {
     command: Option<Command>,
     #[arg(long, default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
+    #[arg(long)]
+    database_dsn_file: Option<PathBuf>,
     #[arg(long)]
     node_id: Option<String>,
     #[arg(long)]
@@ -64,6 +73,8 @@ struct Args {
     runtime_control_advertise_host: Option<String>,
     #[arg(long)]
     runtime_admission_trust_bundle_file: Option<PathBuf>,
+    #[arg(long)]
+    runtime_host_firewall_attestation_file: Option<PathBuf>,
     #[arg(long)]
     runtime_development_identity_container: Option<String>,
     #[arg(long)]
@@ -174,6 +185,15 @@ async fn main() -> Result<()> {
         "--runtime-control-advertise-host must be a hostname or IP address"
     );
     let runtime_admission_trust_bundle_file = admission_trust_bundle_file(&args)?;
+    let host_firewall_required = production_host_firewall_required(
+        control_url.is_some(),
+        args.development,
+        cfg!(target_os = "linux"),
+    )?;
+    let host_firewall = host_firewall::HostFirewallVerifier::new(
+        args.runtime_host_firewall_attestation_file.clone(),
+        host_firewall_required,
+    )?;
     let control_command_verifier = control_command_verifier(&args)?;
     let runtime_development_identity_container = args
         .runtime_development_identity_container
@@ -218,17 +238,31 @@ async fn main() -> Result<()> {
         runtime_volume_quota_option,
         runtime_volume_options,
     )?;
+    let database_dsn_file = args
+        .database_dsn_file
+        .as_deref()
+        .context("--database-dsn-file is required")?;
+    let database = database::open(database_dsn_file, args.development).await?;
+    let store: Arc<dyn state::NodeStateRepository> =
+        Arc::new(state::PostgresNodeStateRepository::open(&args.data_dir, database.clone()).await?);
+    let node_id = store.resolve_node_id(args.node_id).await?;
     let runtime_egress = docker::RuntimeEgressConfig::from_args(
         &args.data_dir,
+        &node_id,
         args.runtime_egress_broker_image
             .context("--runtime-egress-broker-image is required")?,
         args.runtime_egress_destinations,
     )?;
-    let store = Arc::new(state::NodeStore::open(args.data_dir.clone()).await?);
+    let egress_spool_directory = runtime_egress.security_event_spool().to_path_buf();
+    let firewall_security_journal = egress_security::EgressSecurityJournal::open(
+        database,
+        runtime_egress.node_identity_digest().to_string(),
+    )
+    .await?;
     let local_api_token = local_api_token(&args.data_dir)?;
     let signing_identity = Arc::new(identity::NodeSigningIdentity::load(&args.data_dir)?);
-    let relay_manager = Arc::new(relay::RelayManager::default());
-    let node_id = store.resolve_node_id(args.node_id).await?;
+    let monitoring = Arc::new(monitoring::NodeMonitoring::new(control_url.is_some()));
+    let relay_manager = Arc::new(relay::RelayManager::new(monitoring.clone()));
     let artifact_uploader = control_url
         .as_deref()
         .map(|value| {
@@ -249,25 +283,100 @@ async fn main() -> Result<()> {
         args.data_dir.join("snapshots"),
         runtime_volume.clone(),
         runtime_egress,
+        host_firewall,
         runtime_admission_trust_bundle_file,
         runtime_development_identity_container,
         runtime_development_gateway_container,
         runtime_development_git_broker_container,
+        monitoring.clone(),
     );
     if let Some(uploader) = artifact_uploader {
         driver_value = driver_value.with_artifact_uploader(uploader);
     }
     let driver = Arc::new(driver_value);
     driver.preflight().await?;
+    monitoring.record_dependency(monitoring::DependencyKind::Docker, true, Instant::now());
+    monitoring.record_dependency(
+        monitoring::DependencyKind::HostFirewall,
+        true,
+        Instant::now(),
+    );
     driver.reconcile().await?;
+    let firewall_driver = driver.clone();
+    let health_monitoring = monitoring.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        interval.tick().await;
+        let mut failed = false;
+        loop {
+            interval.tick().await;
+            if firewall_security_journal
+                .import_broker_events(&egress_spool_directory)
+                .await
+                .is_err()
+            {
+                tracing::error!("Runtime egress security event import failed");
+            }
+            let docker_started_at = Instant::now();
+            let docker_health = firewall_driver.verify_docker().await;
+            health_monitoring.record_dependency(
+                monitoring::DependencyKind::Docker,
+                docker_health.is_ok(),
+                docker_started_at,
+            );
+            if docker_health.is_err() {
+                tracing::error!("Docker daemon health check failed");
+            }
+            let firewall_started_at = Instant::now();
+            let firewall_health = firewall_driver.host_firewall_observation();
+            health_monitoring.record_dependency(
+                monitoring::DependencyKind::HostFirewall,
+                firewall_health.is_ok(),
+                firewall_started_at,
+            );
+            match firewall_health {
+                Ok(observation) => {
+                    if let Some(observation) = observation
+                        && firewall_security_journal
+                            .record_firewall_totals(
+                                observation.host_input_denied_packets,
+                                observation.cross_bridge_denied_packets,
+                            )
+                            .await
+                            .is_err()
+                    {
+                        tracing::error!("Runtime host firewall security event persistence failed");
+                    }
+                    if failed {
+                        tracing::info!("Runtime host firewall attestation recovered");
+                    }
+                    failed = false;
+                }
+                Err(error) => {
+                    if !failed {
+                        let _ = error;
+                        tracing::error!("Runtime host firewall attestation failed");
+                    }
+                    if firewall_driver
+                        .stop_all_for_firewall_failure()
+                        .await
+                        .is_err()
+                    {
+                        tracing::error!("Failed to stop Runtimes after host firewall failure");
+                    }
+                    failed = true;
+                }
+            }
+        }
+    });
     let egress_driver = driver.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
         interval.tick().await;
         loop {
             interval.tick().await;
-            if let Err(error) = egress_driver.refresh_egress_policy().await {
-                tracing::error!(%error, "Runtime egress policy refresh failed");
+            if egress_driver.refresh_egress_policy().await.is_err() {
+                tracing::error!("Runtime egress policy refresh failed");
             }
         }
     });
@@ -297,6 +406,7 @@ async fn main() -> Result<()> {
             runtime_volume.clone(),
             signed_message_admission,
             control_root_certificates,
+            monitoring.clone(),
         ));
     }
     let app = api::router(
@@ -306,6 +416,7 @@ async fn main() -> Result<()> {
             args.data_dir,
             runtime_volume,
             signed_message_admission,
+            monitoring,
         ),
         local_api_token,
     );
@@ -327,6 +438,19 @@ fn validate_development_service_container(value: &str) -> Result<String> {
         "--runtime-development-gateway-container must be an exact Docker container name"
     );
     Ok(value.to_string())
+}
+
+fn production_host_firewall_required(
+    control_managed: bool,
+    development: bool,
+    linux: bool,
+) -> Result<bool> {
+    let required = control_managed && !development;
+    ensure!(
+        !required || linux,
+        "Production Control-managed Docker Nodes require the Linux host firewall boundary"
+    );
+    Ok(required)
 }
 
 fn valid_advertise_host(value: &str) -> bool {
@@ -461,5 +585,18 @@ fn local_api_token(data_dir: &Path) -> Result<Zeroizing<String>> {
             Ok(token)
         }
         Err(error) => Err(error).context("inspect Node API token"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::production_host_firewall_required;
+
+    #[test]
+    fn production_control_managed_nodes_require_the_linux_firewall_boundary() {
+        assert!(production_host_firewall_required(true, false, true).unwrap());
+        assert!(production_host_firewall_required(true, false, false).is_err());
+        assert!(!production_host_firewall_required(true, true, false).unwrap());
+        assert!(!production_host_firewall_required(false, false, false).unwrap());
     }
 }

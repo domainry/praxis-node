@@ -1,3 +1,4 @@
+use crate::network_policy;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -33,7 +34,7 @@ impl ControlArtifactUploader {
         root_certificates: &[reqwest::Certificate],
     ) -> Result<Self> {
         let base = validate_control_origin(control_url, development)?;
-        let mut builder = reqwest::Client::builder()
+        let mut builder = network_policy::service_client_builder(&base)?
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(5 * 60))
             .redirect(reqwest::redirect::Policy::none())
@@ -59,6 +60,7 @@ pub fn validate_control_origin(control_url: &str, development: bool) -> Result<r
             && matches!(base.path(), "" | "/"),
         "Control URL must be an exact HTTPS origin; HTTP is development-only"
     );
+    network_policy::validate_control_endpoint(&base, development)?;
     base.set_path("/");
     Ok(base)
 }
@@ -189,6 +191,21 @@ mod tests {
             "https://control.example.com#fragment",
         ] {
             assert!(validate_control_origin(value, false).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn control_origin_rejects_infrastructure_and_public_plaintext_addresses() {
+        for value in [
+            "https://168.63.129.16:31900",
+            "https://169.254.169.254:31900",
+            "https://[64:ff9b::a9fe:a9fe]:31900",
+            "https://[64:ff9b:1::a9fe:a9fe]:31900",
+            "https://[fd00:ec2::254]:31900",
+            "https://[fd20:ce::254]:31900",
+            "http://8.8.8.8:31900",
+        ] {
+            assert!(validate_control_origin(value, true).is_err(), "{value}");
         }
     }
 }

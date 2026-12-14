@@ -1,6 +1,8 @@
 use crate::docker::RuntimeDriver;
 use crate::identity::NodeSigningIdentity;
-use crate::state::NodeStore;
+use crate::monitoring::{DependencyKind, NodeMonitoring};
+use crate::network_policy;
+use crate::state::NodeStateRepository;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, bail, ensure};
@@ -14,6 +16,7 @@ use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -85,13 +88,35 @@ impl AccessRegistry {
     }
 }
 
-#[derive(Default)]
 pub struct RelayManager {
     access: Arc<AccessRegistry>,
     tunnels: Mutex<HashMap<String, JoinHandle<()>>>,
+    monitoring: Arc<NodeMonitoring>,
+}
+
+impl Default for RelayManager {
+    fn default() -> Self {
+        Self::new(Arc::new(NodeMonitoring::new(false)))
+    }
+}
+
+#[derive(Clone)]
+struct RelayTunnelServices {
+    access: Arc<AccessRegistry>,
+    driver: Arc<dyn RuntimeDriver>,
+    identity: Arc<NodeSigningIdentity>,
+    monitoring: Arc<NodeMonitoring>,
 }
 
 impl RelayManager {
+    pub fn new(monitoring: Arc<NodeMonitoring>) -> Self {
+        Self {
+            access: Arc::new(AccessRegistry::default()),
+            tunnels: Mutex::new(HashMap::new()),
+            monitoring,
+        }
+    }
+
     pub async fn record_access(&self, runtime_id: RuntimeId, access: RuntimeAccess) {
         self.access.record(runtime_id, access).await;
     }
@@ -99,7 +124,7 @@ impl RelayManager {
     pub async fn connect(
         &self,
         command: ConnectRelayCommand,
-        store: Arc<NodeStore>,
+        store: Arc<dyn NodeStateRepository>,
         driver: Arc<dyn RuntimeDriver>,
         identity: Arc<NodeSigningIdentity>,
     ) -> Result<()> {
@@ -140,7 +165,13 @@ impl RelayManager {
             }
             tunnels.remove(&route_id);
         }
-        let access = self.access.clone();
+        let monitoring = self.monitoring.clone();
+        let services = RelayTunnelServices {
+            access: self.access.clone(),
+            driver,
+            identity,
+            monitoring: monitoring.clone(),
+        };
         let scope = command.access.scope;
         let handle = tokio::spawn(async move {
             if let Err(error) = run_tunnel(
@@ -149,13 +180,13 @@ impl RelayManager {
                 connection_ticket,
                 expires_at,
                 scope,
-                access,
-                driver,
-                identity,
+                services,
             )
             .await
             {
-                tracing::warn!(%error, "Relay tunnel stopped");
+                let _ = error;
+                monitoring.record_dependency(DependencyKind::Relay, false, Instant::now());
+                tracing::warn!("Relay tunnel stopped");
             }
         });
         let mut tunnels = self.tunnels.lock().await;
@@ -171,37 +202,30 @@ impl RelayManager {
                 && !command.reason.bytes().any(|byte| byte.is_ascii_control()),
             "Relay disconnect reason is invalid"
         );
-        if let Some(handle) = self.tunnels.lock().await.remove(&command.scope.route_id) {
+        let mut tunnels = self.tunnels.lock().await;
+        if let Some(handle) = tunnels.remove(&command.scope.route_id) {
             handle.abort();
+        }
+        if tunnels.is_empty() {
+            self.monitoring.clear_dependency(DependencyKind::Relay);
         }
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_tunnel(
     endpoint: String,
     proof_target: String,
     connection_ticket: Zeroizing<String>,
     expires_at: i64,
     scope: RelayRouteScope,
-    access: Arc<AccessRegistry>,
-    driver: Arc<dyn RuntimeDriver>,
-    identity: Arc<NodeSigningIdentity>,
+    services: RelayTunnelServices,
 ) -> Result<()> {
     let lifetime = expires_at.saturating_sub(unix_millis());
     ensure!(lifetime > 0, "Relay command expired before connection");
     tokio::time::timeout(
         std::time::Duration::from_millis(lifetime as u64),
-        connect_and_serve(
-            endpoint,
-            proof_target,
-            &connection_ticket,
-            scope,
-            access,
-            driver,
-            identity,
-        ),
+        connect_and_serve(endpoint, proof_target, &connection_ticket, scope, services),
     )
     .await
     .context("Relay tunnel credential expired")??;
@@ -213,9 +237,7 @@ async fn connect_and_serve(
     proof_target: String,
     connection_ticket: &str,
     scope: RelayRouteScope,
-    access: Arc<AccessRegistry>,
-    driver: Arc<dyn RuntimeDriver>,
-    identity: Arc<NodeSigningIdentity>,
+    services: RelayTunnelServices,
 ) -> Result<()> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert(
@@ -225,7 +247,7 @@ async fn connect_and_serve(
     );
     request.headers_mut().insert(
         "dpop",
-        HeaderValue::from_str(&identity.connection_proof(
+        HeaderValue::from_str(&services.identity.connection_proof(
             connection_ticket,
             "GET",
             &proof_target,
@@ -239,10 +261,13 @@ async fn connect_and_serve(
         .max_write_buffer_size(8 << 20)
         .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
-    let (socket, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true)
-        .await
-        .context("connect Relay tunnel")?;
-    serve(socket, scope, access, driver).await
+    let started_at = Instant::now();
+    let connected = tokio_tungstenite::connect_async_with_config(request, Some(config), true).await;
+    services
+        .monitoring
+        .record_dependency(DependencyKind::Relay, connected.is_ok(), started_at);
+    let (socket, _) = connected.context("connect Relay tunnel")?;
+    serve(socket, scope, services.access, services.driver).await
 }
 
 async fn serve<S>(
@@ -395,15 +420,19 @@ async fn proxy_http(
         "Relay HTTP method is not allowed"
     );
     let endpoint = driver.control_endpoint(runtime_id).await?;
-    let client = reqwest::Client::builder()
+    let base = reqwest::Url::parse(&endpoint).context("Runtime Control endpoint is invalid")?;
+    network_policy::validate_private_endpoint(&base)?;
+    let target = base.join(&request.path)?;
+    ensure!(
+        target.origin() == base.origin(),
+        "Runtime Control endpoint escaped its origin"
+    );
+    let client = network_policy::private_service_client_builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .redirect(Policy::none())
         .build()?;
     let mut outbound = client
-        .request(
-            method,
-            format!("{}{}", endpoint.trim_end_matches('/'), request.path),
-        )
+        .request(method, target)
         .header("X-Secret-Key", &candidate.token);
     if let Some(content_type) = request.content_type {
         outbound = outbound.header(reqwest::header::CONTENT_TYPE, content_type);
@@ -505,15 +534,17 @@ fn validate_tunnel_endpoint(endpoint: &str, scope: &RelayRouteScope) -> Result<(
         "Relay endpoint scope is invalid"
     );
     let mut proof_target = parsed.clone();
+    let loopback = is_loopback_host(parsed.host_str().unwrap_or_default());
     match parsed.scheme() {
         "wss" => proof_target
             .set_scheme("https")
             .map_err(|_| anyhow::anyhow!("Relay endpoint scheme is invalid"))?,
-        "ws" if is_loopback_host(parsed.host_str().unwrap_or_default()) => proof_target
+        "ws" if loopback => proof_target
             .set_scheme("http")
             .map_err(|_| anyhow::anyhow!("Relay endpoint scheme is invalid"))?,
         _ => bail!("Relay endpoint must use WSS"),
     }
+    network_policy::validate_relay_endpoint_address(&parsed, loopback)?;
     Ok((parsed.to_string(), proof_target.to_string()))
 }
 

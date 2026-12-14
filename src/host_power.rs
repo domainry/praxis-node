@@ -1,5 +1,5 @@
 use crate::docker::RuntimeDriver;
-use crate::state::NodeStore;
+use crate::state::NodeStateRepository;
 use anyhow::Result;
 use praxis_protocol::RuntimeStatus;
 use std::sync::Arc;
@@ -7,24 +7,27 @@ use std::time::Duration;
 #[cfg(not(target_os = "windows"))]
 use tokio::process::{Child, Command};
 
-pub async fn monitor(store: Arc<NodeStore>, driver: Arc<dyn RuntimeDriver>) {
+pub async fn monitor(store: Arc<dyn NodeStateRepository>, driver: Arc<dyn RuntimeDriver>) {
     let mut inhibitor = HostSleepInhibitor::default();
     loop {
-        let required = match active_run_exists(&store, &driver).await {
+        let required = match active_run_exists(store.as_ref(), &driver).await {
             Ok(required) => required,
-            Err(error) => {
-                tracing::warn!(%error, "Failed to inspect Runtime activity for host sleep");
+            Err(_error) => {
+                tracing::warn!("Failed to inspect Runtime activity for host sleep");
                 true
             }
         };
-        if let Err(error) = inhibitor.set_required(required).await {
-            tracing::warn!(%error, "Failed to update host sleep inhibition");
+        if inhibitor.set_required(required).await.is_err() {
+            tracing::warn!("Failed to update host sleep inhibition");
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
-async fn active_run_exists(store: &NodeStore, driver: &Arc<dyn RuntimeDriver>) -> Result<bool> {
+async fn active_run_exists(
+    store: &dyn NodeStateRepository,
+    driver: &Arc<dyn RuntimeDriver>,
+) -> Result<bool> {
     for stored in store.list_runtimes().await? {
         if stored.runtime.status == RuntimeStatus::Ready
             && driver.active_runs(&stored.runtime.runtime_id).await? > 0

@@ -1,3 +1,4 @@
+use crate::network_policy;
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -57,8 +58,7 @@ pub async fn run(args: RuntimeGatewayArgs) -> Result<()> {
         args.max_connections > 0 && args.max_connections <= MAX_CONNECTIONS,
         "Runtime Gateway max connections must be between 1 and {MAX_CONNECTIONS}"
     );
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let client = network_policy::private_service_client_builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .pool_idle_timeout(Duration::from_secs(30))

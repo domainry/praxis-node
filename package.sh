@@ -19,12 +19,15 @@ trap 'rm -rf "$temporary"' EXIT
 mkdir -p "$temporary/$package_name/bin" "$output_directory"
 if [ "$target" = windows ]; then
   cp "$binary" "$temporary/$package_name/bin/praxis-node.exe"
-  cp "$root/deploy/install.ps1" "$temporary/$package_name/install.ps1"
 else
   cp "$binary" "$temporary/$package_name/bin/praxis-node"
   chmod 0755 "$temporary/$package_name/bin/praxis-node"
-  cp "$root/deploy/install.sh" "$temporary/$package_name/install.sh"
-  chmod 0755 "$temporary/$package_name/install.sh"
+  if [ "$target" = linux ]; then
+    cp "$root/deploy/install.sh" "$temporary/$package_name/install.sh"
+    cp "$root/deploy/install-host-firewall.sh" "$temporary/$package_name/install-host-firewall.sh"
+    cp "$root/deploy/runtime-firewall.sh" "$temporary/$package_name/runtime-firewall.sh"
+    chmod 0755 "$temporary/$package_name/install.sh" "$temporary/$package_name/install-host-firewall.sh" "$temporary/$package_name/runtime-firewall.sh"
+  fi
 fi
 cp "$root/README.md" "$temporary/$package_name/README.md"
 

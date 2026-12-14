@@ -2,8 +2,12 @@ use crate::capabilities;
 use crate::control_commands::ControlCommandVerifier;
 use crate::docker::{RuntimeDriver, RuntimeVolumeConfig};
 use crate::identity::{NodeEnrollmentIdentity, NodeSigningIdentity};
+use crate::monitoring::{DependencyKind, NodeMonitoring};
+use crate::network_policy;
 use crate::relay::RelayManager;
-use crate::state::NodeStore;
+use crate::state::{
+    NodeOperationRecord, NodeStateRepository, OperationOutcome, StoredLaunchReceipt,
+};
 use praxis_protocol::{
     NodeAuthentication, NodeCommand, NodeEnrollmentAuthentication, NodeHeartbeatRequest,
     NodeHeartbeatResponse, NodePlacement, NodeStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR,
@@ -15,11 +19,12 @@ use praxis_protocol::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     control_url: String,
-    store: Arc<NodeStore>,
+    store: Arc<dyn NodeStateRepository>,
     driver: Arc<dyn RuntimeDriver>,
     data_dir: PathBuf,
     placement: NodePlacement,
@@ -30,29 +35,48 @@ pub async fn run(
     runtime_volume: Option<RuntimeVolumeConfig>,
     signed_message_admission: bool,
     root_certificates: Vec<reqwest::Certificate>,
+    monitoring: Arc<NodeMonitoring>,
 ) {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .https_only(control_url.starts_with("https://"));
+    let client_started_at = Instant::now();
+    let endpoint = match reqwest::Url::parse(&control_url) {
+        Ok(endpoint) => endpoint,
+        Err(_error) => {
+            monitoring.record_dependency(DependencyKind::Control, false, client_started_at);
+            tracing::error!("Failed to initialize Control HTTP client");
+            return;
+        }
+    };
+    let mut builder = match network_policy::service_client_builder(&endpoint) {
+        Ok(builder) => builder,
+        Err(_error) => {
+            monitoring.record_dependency(DependencyKind::Control, false, client_started_at);
+            tracing::error!("Failed to initialize Control HTTP client");
+            return;
+        }
+    }
+    .connect_timeout(Duration::from_secs(5))
+    .timeout(Duration::from_secs(30))
+    .redirect(reqwest::redirect::Policy::none())
+    .no_proxy()
+    .https_only(control_url.starts_with("https://"));
     for certificate in root_certificates {
         builder = builder.add_root_certificate(certificate);
     }
     let client = match builder.build() {
         Ok(client) => client,
-        Err(error) => {
-            tracing::error!(%error, "Failed to initialize Control HTTP client");
+        Err(_error) => {
+            monitoring.record_dependency(DependencyKind::Control, false, client_started_at);
+            tracing::error!("Failed to initialize Control HTTP client");
             return;
         }
     };
     let base = control_url.trim_end_matches('/').to_string();
     loop {
-        match register(
+        let started_at = Instant::now();
+        let registration = register(
             &client,
             &base,
-            &store,
+            store.as_ref(),
             &data_dir,
             placement.clone(),
             &identity,
@@ -60,8 +84,9 @@ pub async fn run(
             runtime_volume.as_ref(),
             signed_message_admission,
         )
-        .await
-        {
+        .await;
+        monitoring.record_dependency(DependencyKind::Control, registration.is_ok(), started_at);
+        match registration {
             Ok(response) => {
                 heartbeat_loop(
                     &client,
@@ -75,10 +100,11 @@ pub async fn run(
                     &relay,
                     runtime_volume.as_ref(),
                     signed_message_admission,
+                    &monitoring,
                 )
                 .await;
             }
-            Err(error) => tracing::warn!(%error, "Node registration failed"),
+            Err(_error) => tracing::warn!("Node registration failed"),
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -88,7 +114,7 @@ pub async fn run(
 async fn register(
     client: &reqwest::Client,
     base: &str,
-    store: &NodeStore,
+    store: &dyn NodeStateRepository,
     data_dir: &std::path::Path,
     placement: NodePlacement,
     identity: &NodeSigningIdentity,
@@ -127,7 +153,7 @@ async fn register(
 async fn heartbeat_loop(
     client: &reqwest::Client,
     base: &str,
-    store: &Arc<NodeStore>,
+    store: &Arc<dyn NodeStateRepository>,
     driver: &Arc<dyn RuntimeDriver>,
     data_dir: &std::path::Path,
     interval_seconds: u32,
@@ -136,13 +162,14 @@ async fn heartbeat_loop(
     relay: &Arc<RelayManager>,
     runtime_volume: Option<&RuntimeVolumeConfig>,
     signed_message_admission: bool,
+    monitoring: &Arc<NodeMonitoring>,
 ) {
     let mut sequence = 1_u64;
     loop {
         let runtimes = match store.list_runtimes().await {
             Ok(runtimes) => runtimes,
-            Err(error) => {
-                tracing::warn!(%error, "Failed to read local Runtime state");
+            Err(_error) => {
+                tracing::warn!("Failed to read local Runtime state");
                 tokio::time::sleep(Duration::from_secs(interval_seconds.into())).await;
                 continue;
             }
@@ -172,12 +199,8 @@ async fn heartbeat_loop(
             let control_endpoint = if ready {
                 match driver.control_endpoint(&stored.runtime.runtime_id).await {
                     Ok(endpoint) => Some(endpoint),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            runtime_id = %stored.runtime.runtime_id.0,
-                            "Failed to resolve Runtime Control endpoint"
-                        );
+                    Err(_error) => {
+                        tracing::warn!("Failed to resolve Runtime Control endpoint");
                         None
                     }
                 }
@@ -186,13 +209,18 @@ async fn heartbeat_loop(
             };
             let launch_receipt = if ready {
                 match driver.launch_receipt(&stored.runtime.runtime_id).await {
-                    Ok(receipt) => Some(receipt),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            runtime_id = %stored.runtime.runtime_id.0,
-                            "Failed to attest Runtime launch"
-                        );
+                    Ok(receipt) => {
+                        let _ = store
+                            .save_launch_receipt(&StoredLaunchReceipt {
+                                runtime_owner_key: stored.runtime.runtime_owner_key.clone(),
+                                receipt: receipt.clone(),
+                                recorded_at: sent_at,
+                            })
+                            .await;
+                        Some(receipt)
+                    }
+                    Err(_error) => {
+                        tracing::warn!("Failed to attest Runtime launch");
                         None
                     }
                 }
@@ -207,12 +235,8 @@ async fn heartbeat_loop(
             let active_runs = if ready {
                 match driver.active_runs(&stored.runtime.runtime_id).await {
                     Ok(active_runs) => Some(active_runs),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            runtime_id = %stored.runtime.runtime_id.0,
-                            "Failed to inspect Runtime activity"
-                        );
+                    Err(_error) => {
+                        tracing::warn!("Failed to inspect Runtime activity");
                         None
                     }
                 }
@@ -222,12 +246,8 @@ async fn heartbeat_loop(
             let principal_access = if ready {
                 match driver.principal_access(&stored.runtime.runtime_id).await {
                     Ok(access) => Some(access),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            runtime_id = %stored.runtime.runtime_id.0,
-                            "Failed to inspect Runtime Principal"
-                        );
+                    Err(_error) => {
+                        tracing::warn!("Failed to inspect Runtime Principal");
                         None
                     }
                 }
@@ -258,8 +278,8 @@ async fn heartbeat_loop(
                 })
                 .map(|stored| stored.snapshot)
                 .collect(),
-            Err(error) => {
-                tracing::warn!(%error, "Failed to read local Snapshot state");
+            Err(_error) => {
+                tracing::warn!("Failed to read local Snapshot state");
                 tokio::time::sleep(Duration::from_secs(interval_seconds.into())).await;
                 continue;
             }
@@ -267,8 +287,8 @@ async fn heartbeat_loop(
         let mut request = NodeHeartbeatRequest {
             node_id: match store.node_id().await {
                 Ok(node_id) => node_id,
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to load Node identity");
+                Err(_error) => {
+                    tracing::warn!("Failed to load Node identity");
                     break;
                 }
             },
@@ -289,34 +309,43 @@ async fn heartbeat_loop(
                 issued_at: sent_at,
                 signature: identity.sign(&payload),
             }),
-            Err(error) => {
-                tracing::error!(%error, "Failed to sign Node heartbeat");
+            Err(_error) => {
+                tracing::error!("Failed to sign Node heartbeat");
                 return;
             }
         };
-        match post::<_, NodeHeartbeatResponse>(
+        let heartbeat_started_at = Instant::now();
+        let heartbeat = post::<_, NodeHeartbeatResponse>(
             client,
             &format!("{base}/v1/nodes/heartbeat"),
             &request,
         )
-        .await
-        {
+        .await;
+        monitoring.record_dependency(
+            DependencyKind::Control,
+            heartbeat.is_ok(),
+            heartbeat_started_at,
+        );
+        match heartbeat {
             Ok(response) => {
                 let node_id = request.node_id.clone();
-                if let Err(error) = command_verifier.verify(&node_id, sequence, &response, now()) {
-                    tracing::error!(%error, sequence, "Control command response verification failed");
+                if command_verifier
+                    .verify(&node_id, sequence, &response, now())
+                    .is_err()
+                {
+                    tracing::error!(sequence, "Control command response verification failed");
                     return;
                 }
                 sequence = sequence.saturating_add(1);
                 for command in response.commands {
                     let _ = execute_command(store, driver, identity, relay, command).await;
                 }
-                if let Err(error) = store.cleanup_deleted_runtimes().await {
-                    tracing::error!(%error, "Failed to clean deleted Runtime records");
+                if store.cleanup_deleted_runtimes().await.is_err() {
+                    tracing::error!("Failed to clean deleted Runtime records");
                 }
             }
-            Err(error) => {
-                tracing::warn!(%error, sequence, "Node heartbeat failed");
+            Err(_error) => {
+                tracing::warn!(sequence, "Node heartbeat failed");
                 return;
             }
         }
@@ -325,13 +354,14 @@ async fn heartbeat_loop(
 }
 
 async fn execute_command(
-    store: &Arc<NodeStore>,
+    store: &Arc<dyn NodeStateRepository>,
     driver: &Arc<dyn RuntimeDriver>,
     identity: &Arc<NodeSigningIdentity>,
     relay: &Arc<RelayManager>,
     command: NodeCommand,
 ) -> bool {
     let command_id = command_id(&command).clone();
+    let kind = node_command_kind(&command);
     let durable = !matches!(
         &command,
         NodeCommand::ConnectRelay(_) | NodeCommand::DisconnectRelay(_)
@@ -362,19 +392,53 @@ async fn execute_command(
             return false;
         }
     };
+    let outcome = if result.is_ok() {
+        OperationOutcome::Succeeded
+    } else {
+        OperationOutcome::Failed
+    };
+    let _ = store
+        .record_operation(&NodeOperationRecord {
+            operation_id: format!("op_{}", uuid::Uuid::now_v7().simple()),
+            command_id: Some(command_id.clone()),
+            runtime_id: None,
+            runtime_owner_key: None,
+            operation_kind: kind.to_owned(),
+            outcome,
+            recorded_at: now(),
+        })
+        .await;
     match result {
         Ok(()) if !durable => true,
         Ok(()) => match store.mark_command_processed(&command_id).await {
             Ok(()) => true,
-            Err(error) => {
-                tracing::error!(%error, "Failed to persist command completion");
+            Err(_error) => {
+                tracing::error!("Failed to persist command completion");
                 false
             }
         },
-        Err(error) => {
-            tracing::error!(%error, "Node command failed");
+        Err(_error) => {
+            tracing::error!("Node command failed");
             false
         }
+    }
+}
+
+fn node_command_kind(command: &NodeCommand) -> &'static str {
+    match command {
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Create(_)) => "runtime.create",
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Start(_)) => "runtime.start",
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Renew(_)) => "runtime.renew",
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Stop(_)) => "runtime.stop",
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Delete(_)) => "runtime.delete",
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Inspect(_)) => "runtime.inspect",
+        NodeCommand::RevokeLease(_) => "runtime.revoke_lease",
+        NodeCommand::Snapshot(praxis_protocol::SnapshotCommand::Create(_)) => "snapshot.create",
+        NodeCommand::Snapshot(praxis_protocol::SnapshotCommand::Delete(_)) => "snapshot.delete",
+        NodeCommand::Snapshot(praxis_protocol::SnapshotCommand::Inspect(_)) => "snapshot.inspect",
+        NodeCommand::ConnectRelay(_) => "relay.connect",
+        NodeCommand::DisconnectRelay(_) => "relay.disconnect",
+        NodeCommand::Migration(_) => "migration",
     }
 }
 
@@ -410,11 +474,7 @@ where
 {
     let response = client.post(url).json(body).send().await?;
     if !response.status().is_success() {
-        anyhow::bail!(
-            "Control Plane returned {}: {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        );
+        anyhow::bail!("Control Plane returned status {}", response.status());
     }
     Ok(response.json().await?)
 }
