@@ -24,6 +24,47 @@ fn is_sensitive_key(key: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+fn sanitize_ascii_str(key: &str, input: &str) -> String {
+    if input.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\t') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut last_space = false;
+    for ch in input.chars() {
+        if ch.is_ascii() && (ch as u32) >= 0x20 && (ch as u32) <= 0x7E {
+            if ch == ' ' {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                out.push(ch);
+                last_space = false;
+            }
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    let cleaned = out.trim();
+    if !cleaned.is_empty() {
+        return cleaned.to_string();
+    }
+    let lk = key.to_ascii_lowercase();
+    if lk.contains("error") || lk.contains("reason") {
+        "localized_error".to_string()
+    } else {
+        "non_ascii_redacted".to_string()
+    }
+}
+
+fn sanitize_value(key: &str, value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(sanitize_ascii_str(key, s)),
+        _ => value.clone(),
+    }
+}
+
 pub(crate) fn format_biz_event(
     level: &str,
     service: &str,
@@ -36,17 +77,17 @@ pub(crate) fn format_biz_event(
         .format(&Rfc3339)
         .unwrap_or_default();
     obj.insert("ts".to_string(), Value::String(ts));
-    obj.insert("level".to_string(), Value::String(level.to_string()));
-    obj.insert("service".to_string(), Value::String(service.to_string()));
-    obj.insert("event".to_string(), Value::String(event.to_string()));
+    obj.insert("level".to_string(), Value::String(sanitize_ascii_str("level", level)));
+    obj.insert("service".to_string(), Value::String(sanitize_ascii_str("service", service)));
+    obj.insert("event".to_string(), Value::String(sanitize_ascii_str("event", event)));
     if let Some(tid) = trace_id.filter(|s| !s.is_empty()) {
-        obj.insert("trace_id".to_string(), Value::String(tid.to_string()));
+        obj.insert("trace_id".to_string(), Value::String(sanitize_ascii_str("trace_id", tid)));
     }
     for (k, v) in fields {
         if k.is_empty() || is_sensitive_key(k) {
             continue;
         }
-        obj.insert((*k).to_string(), v.clone());
+        obj.insert((*k).to_string(), sanitize_value(k, v));
     }
     Value::Object(obj).to_string()
 }
@@ -92,5 +133,23 @@ mod tests {
         assert_eq!(parsed["duration_ms"], 420);
         assert!(parsed.get("secret_key").is_none());
         assert!(parsed.get("access_token").is_none());
+    }
+
+    #[test]
+    fn strips_non_ascii_from_log_values() {
+        let line = format_biz_event(
+            "ERROR",
+            "praxis-node",
+            "node.runtime.command_failed",
+            None,
+            &[
+                ("error_code", json!("容器启动失败")),
+                ("stage", json!("start 异常")),
+            ],
+        );
+        assert!(line.is_ascii(), "log line must be pure ASCII: {line}");
+        let parsed: Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(parsed["error_code"], "localized_error");
+        assert_eq!(parsed["stage"], "start");
     }
 }
