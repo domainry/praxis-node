@@ -182,6 +182,7 @@ impl DockerRuntimeDriver {
                 .inspect(InspectRuntimeCommand {
                     command_id: CommandId(format!("reconcile_{}", stored.runtime.runtime_id.0)),
                     runtime_id: stored.runtime.runtime_id.clone(),
+                    traceparent: None,
                 })
                 .await;
             if inspected.is_err() {
@@ -446,6 +447,7 @@ impl DockerRuntimeDriver {
                 .inspect(InspectRuntimeCommand {
                     command_id: command.command_id,
                     runtime_id: stored.runtime.runtime_id,
+                    traceparent: command.traceparent,
                 })
                 .await;
         }
@@ -900,15 +902,19 @@ impl RuntimeDriver for DockerRuntimeDriver {
             Some(self.member_lock(id).lock().await)
         } else { None };
         let started_at = std::time::Instant::now();
-        let (command_id, runtime_id) = match &command {
-            RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
-            RuntimeLifecycleCommand::Start(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
-            RuntimeLifecycleCommand::Stop(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
-            RuntimeLifecycleCommand::Delete(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
-            RuntimeLifecycleCommand::Renew(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
-            RuntimeLifecycleCommand::Inspect(c) => (c.command_id.0.clone(), c.runtime_id.0.clone()),
+        let (command_id, runtime_id, command_tp) = match &command {
+            RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
+            RuntimeLifecycleCommand::Start(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
+            RuntimeLifecycleCommand::Stop(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
+            RuntimeLifecycleCommand::Delete(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
+            RuntimeLifecycleCommand::Renew(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
+            RuntimeLifecycleCommand::Inspect(c) => (c.command_id.0.clone(), c.runtime_id.0.clone(), c.traceparent.clone()),
         };
-        let trace_id = current_trace_id();
+        let trace_id = command_tp
+            .as_deref()
+            .and_then(crate::otlp_trace::parse_traceparent)
+            .map(|(tid, _)| tid)
+            .or_else(current_trace_id);
         let kind = match &command {
             RuntimeLifecycleCommand::Create(_) => "create",
             RuntimeLifecycleCommand::Start(_) => "start",
@@ -928,13 +934,19 @@ impl RuntimeDriver for DockerRuntimeDriver {
             &command,
             RuntimeLifecycleCommand::Create(_) | RuntimeLifecycleCommand::Start(_)
         );
-        let result = match command {
-            RuntimeLifecycleCommand::Create(command) => self.create(command).await,
-            RuntimeLifecycleCommand::Start(command) => self.start(command).await,
-            RuntimeLifecycleCommand::Renew(command) => self.renew(command).await,
-            RuntimeLifecycleCommand::Stop(command) => self.stop(command).await,
-            RuntimeLifecycleCommand::Delete(command) => self.delete(command).await,
-            RuntimeLifecycleCommand::Inspect(command) => self.inspect(command).await,
+        let exec_fut = async {
+            match command {
+                RuntimeLifecycleCommand::Create(command) => self.create(command).await,
+                RuntimeLifecycleCommand::Start(command) => self.start(command).await,
+                RuntimeLifecycleCommand::Renew(command) => self.renew(command).await,
+                RuntimeLifecycleCommand::Stop(command) => self.stop(command).await,
+                RuntimeLifecycleCommand::Delete(command) => self.delete(command).await,
+                RuntimeLifecycleCommand::Inspect(command) => self.inspect(command).await,
+            }
+        };
+        let result = match &trace_id {
+            Some(tid) => crate::bizlog::CURRENT_TRACE_ID.scope(tid.clone(), exec_fut).await,
+            None => exec_fut.await,
         };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         match &result {

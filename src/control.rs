@@ -452,6 +452,7 @@ async fn execute_command(
                     .execute(RuntimeLifecycleCommand::Renew(RenewRuntimeLeaseCommand {
                         command_id,
                         lease: lease.clone(),
+                        traceparent: None,
                     }))
                     .await
                     .is_ok();
@@ -480,6 +481,7 @@ async fn execute_command(
                 lease: command.lease,
                 reason: command.reason,
                 sleep: false,
+                traceparent: None,
             }))
             .await
             .map(|_| ()),
@@ -497,6 +499,7 @@ async fn execute_command(
                     lease: cmd.source_lease,
                     reason: format!("migration.prepare:{}", cmd.migration_id.0),
                     sleep: false,
+                    traceparent: None,
                 }))
                 .await
                 .map(|_| ()),
