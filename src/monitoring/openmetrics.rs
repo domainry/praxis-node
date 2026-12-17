@@ -227,6 +227,24 @@ pub fn write_openmetrics(snapshot: &ObservationEnvelope) -> String {
             writer.write_metric(name, &labels, value);
         }
     }
+    writer.write_help(
+        "praxis_node_otlp_spans_dropped_total",
+        "Total OTLP spans dropped by praxis-node due to full exporter queue.",
+    );
+    writer.write_metric(
+        "praxis_node_otlp_spans_dropped_total",
+        &[("owner", OWNER)],
+        crate::otlp_trace::dropped_span_count() as f64,
+    );
+    writer.write_help(
+        "praxis_node_otlp_export_failed_total",
+        "Total OTLP span export requests that failed or received non-2xx from collector.",
+    );
+    writer.write_metric(
+        "praxis_node_otlp_export_failed_total",
+        &[("owner", OWNER)],
+        crate::otlp_trace::export_failed_span_count() as f64,
+    );
     writer.finish()
 }
 

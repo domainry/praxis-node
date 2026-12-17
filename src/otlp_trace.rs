@@ -20,14 +20,18 @@ use std::{
 
 static GLOBAL_COMMAND_TRACER: OnceLock<OtlpTracer> = OnceLock::new();
 static DROPPED_SPANS: AtomicU64 = AtomicU64::new(0);
+static EXPORT_FAILED_SPANS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn now_unix_nanos_public() -> u128 {
     now_unix_nanos()
 }
 
-#[allow(dead_code)]
 pub(crate) fn dropped_span_count() -> u64 {
     DROPPED_SPANS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn export_failed_span_count() -> u64 {
+    EXPORT_FAILED_SPANS.load(Ordering::Relaxed)
 }
 
 pub(crate) fn emit_command_span(
@@ -45,42 +49,44 @@ pub(crate) fn emit_command_span(
     }
     let span_id = random_hex_8();
     let tracer = GLOBAL_COMMAND_TRACER.get_or_init(|| OtlpTracer::from_env("praxis-node"));
-    if let Some(tx) = &tracer.tx {
-        if tx
-            .try_send(SpanRecord {
-                trace_id: trace_id.to_string(),
-                span_id: span_id.clone(),
-                parent_span_id: parent_span_id.map(ToString::to_string),
-                name: name.to_string(),
-                method: "COMMAND".to_string(),
-                path: path.to_string(),
-                status_code: if ok { 200 } else { 500 },
-                tenant_id: tenant_id.filter(|s| !s.is_empty()).map(ToString::to_string),
-                start_ns,
-                end_ns,
-            })
-            .is_err()
-        {
-            let dropped = DROPPED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped == 1 || dropped % 100 == 0 {
-                crate::bizlog::log_biz_event(
-                    "WARN",
-                    "praxis-node",
-                    "otlp.span.dropped",
-                    Some(trace_id),
-                    &[
-                        ("span_name", serde_json::json!(name)),
-                        ("dropped_total", serde_json::json!(dropped)),
-                        ("reason", serde_json::json!("exporter_queue_full")),
-                    ],
-                );
-            }
+    let Some(tx) = &tracer.tx else {
+        return None;
+    };
+    if tx
+        .try_send(SpanRecord {
+            trace_id: trace_id.to_string(),
+            span_id: span_id.clone(),
+            parent_span_id: parent_span_id.map(ToString::to_string),
+            name: name.to_string(),
+            method: "COMMAND".to_string(),
+            path: path.to_string(),
+            status_code: if ok { 200 } else { 500 },
+            tenant_id: tenant_id.filter(|s| !s.is_empty()).map(ToString::to_string),
+            start_ns,
+            end_ns,
+        })
+        .is_err()
+    {
+        let dropped = DROPPED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped == 1 || dropped % 100 == 0 {
+            crate::bizlog::log_biz_event(
+                "WARN",
+                "praxis-node",
+                "otlp.span.dropped",
+                Some(trace_id),
+                &[
+                    ("span_name", serde_json::json!(name)),
+                    ("dropped_total", serde_json::json!(dropped)),
+                    ("reason", serde_json::json!("exporter_queue_full")),
+                ],
+            );
         }
+        return None;
     }
     Some(span_id)
 }
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
 };
@@ -133,7 +139,22 @@ impl OtlpTracer {
             tokio::spawn(async move {
                 while let Some(sp) = rx.recv().await {
                     let body = encode_otlp_json(&svc_clone, &env_name, &version, &sp);
-                    let _ = post_otlp_json(&host_port, &base_path, &body).await;
+                    if let Err(err) = post_otlp_json(&host_port, &base_path, &body).await {
+                        let failed = EXPORT_FAILED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if failed == 1 || failed % 50 == 0 {
+                            crate::bizlog::log_biz_event(
+                                "WARN",
+                                &svc_clone,
+                                "otlp.export.failed",
+                                Some(&sp.trace_id),
+                                &[
+                                    ("span_name", serde_json::json!(sp.name)),
+                                    ("failed_total", serde_json::json!(failed)),
+                                    ("error_code", serde_json::json!(err.to_string())),
+                                ],
+                            );
+                        }
+                    }
                 }
             });
             Some(tx)
@@ -322,8 +343,36 @@ async fn post_otlp_json(host_port: &str, base_path: &str, body: &str) -> std::io
     let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(host_port))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp connect timeout"))??;
-    stream.write_all(req.as_bytes()).await?;
+    tokio::time::timeout(Duration::from_secs(2), stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp write timeout"))??;
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp read timeout"))??;
     let _ = stream.shutdown().await;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "otlp empty response",
+        ));
+    }
+    let header_line = std::str::from_utf8(&buf[..n])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let status = header_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("otlp collector http status {status}"),
+        ));
+    }
     Ok(())
 }
 
