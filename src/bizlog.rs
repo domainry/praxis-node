@@ -1,6 +1,17 @@
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+tokio::task_local! {
+    pub(crate) static CURRENT_TRACE_ID: String;
+}
+
+pub(crate) fn current_trace_id() -> Option<String> {
+    CURRENT_TRACE_ID
+        .try_with(|s| s.clone())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "password",
     "passwd",
@@ -151,5 +162,19 @@ mod tests {
         let parsed: Value = serde_json::from_str(&line).expect("valid json");
         assert_eq!(parsed["error_code"], "localized_error");
         assert_eq!(parsed["stage"], "start");
+    }
+
+    #[tokio::test]
+    async fn propagates_task_local_trace_id() {
+        assert!(current_trace_id().is_none());
+        let observed = CURRENT_TRACE_ID
+            .scope("4bf92f3577b34da6a3ce929d0e0e4736".to_string(), async {
+                current_trace_id()
+            })
+            .await;
+        assert_eq!(
+            observed.as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
     }
 }

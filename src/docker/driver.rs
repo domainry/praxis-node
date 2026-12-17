@@ -20,7 +20,7 @@ use super::{
     RUNTIME_ID_LABEL, RUNTIME_PORT, RuntimeCommandOutput, RuntimeDriver,
 };
 use crate::artifact_upload::ArtifactUploader;
-use crate::bizlog::log_biz_event;
+use crate::bizlog::{current_trace_id, log_biz_event};
 use crate::host_firewall::{HostFirewallObservation, HostFirewallVerifier};
 use crate::monitoring::{NodeMonitoring, SloOperation};
 use crate::runtime_proxy::InternalRuntimeProxyRegistry;
@@ -900,14 +900,15 @@ impl RuntimeDriver for DockerRuntimeDriver {
             Some(self.member_lock(id).lock().await)
         } else { None };
         let started_at = std::time::Instant::now();
-        let runtime_id = match &command {
-            RuntimeLifecycleCommand::Create(c) => c.lease.runtime_id.0.clone(),
-            RuntimeLifecycleCommand::Start(c) => c.lease.runtime_id.0.clone(),
-            RuntimeLifecycleCommand::Stop(c) => c.lease.runtime_id.0.clone(),
-            RuntimeLifecycleCommand::Delete(c) => c.lease.runtime_id.0.clone(),
-            RuntimeLifecycleCommand::Renew(c) => c.lease.runtime_id.0.clone(),
-            RuntimeLifecycleCommand::Inspect(c) => c.runtime_id.0.clone(),
+        let (command_id, runtime_id) = match &command {
+            RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
+            RuntimeLifecycleCommand::Start(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
+            RuntimeLifecycleCommand::Stop(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
+            RuntimeLifecycleCommand::Delete(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
+            RuntimeLifecycleCommand::Renew(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone()),
+            RuntimeLifecycleCommand::Inspect(c) => (c.command_id.0.clone(), c.runtime_id.0.clone()),
         };
+        let trace_id = current_trace_id();
         let kind = match &command {
             RuntimeLifecycleCommand::Create(_) => "create",
             RuntimeLifecycleCommand::Start(_) => "start",
@@ -942,9 +943,10 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "INFO",
                     "praxis-node",
                     "node.runtime.command_completed",
-                    None,
+                    trace_id.as_deref(),
                     &[
                         ("node_id", serde_json::json!(self.node_id.0)),
+                        ("command_id", serde_json::json!(command_id)),
                         ("runtime_id", serde_json::json!(runtime_id)),
                         ("command", serde_json::json!(kind)),
                         ("duration_ms", serde_json::json!(duration_ms)),
@@ -956,9 +958,10 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "ERROR",
                     "praxis-node",
                     "node.runtime.command_failed",
-                    None,
+                    trace_id.as_deref(),
                     &[
                         ("node_id", serde_json::json!(self.node_id.0)),
+                        ("command_id", serde_json::json!(command_id)),
                         ("runtime_id", serde_json::json!(runtime_id)),
                         ("command", serde_json::json!(kind)),
                         ("stage", serde_json::json!(kind)),
@@ -985,6 +988,12 @@ impl RuntimeDriver for DockerRuntimeDriver {
     async fn execute_snapshot(&self, command: SnapshotCommand) -> Result<Snapshot> {
         ensure!(!self.node_id.0.starts_with("pool-"), "operation requires a member-scoped storage worker");
         let started_at = std::time::Instant::now();
+        let command_id = match &command {
+            SnapshotCommand::Create(c) => c.command_id.0.clone(),
+            SnapshotCommand::Delete(c) => c.command_id.0.clone(),
+            SnapshotCommand::Inspect(c) => c.command_id.0.clone(),
+        };
+        let trace_id = current_trace_id();
         let action = match &command {
             SnapshotCommand::Create(_) => "create",
             SnapshotCommand::Delete(_) => "delete",
@@ -1007,9 +1016,10 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "INFO",
                     "praxis-node",
                     "node.snapshot.completed",
-                    None,
+                    trace_id.as_deref(),
                     &[
                         ("node_id", serde_json::json!(self.node_id.0)),
+                        ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),
                         ("duration_ms", serde_json::json!(duration_ms)),
                     ],
@@ -1020,9 +1030,10 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "ERROR",
                     "praxis-node",
                     "node.snapshot.failed",
-                    None,
+                    trace_id.as_deref(),
                     &[
                         ("node_id", serde_json::json!(self.node_id.0)),
+                        ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),
                         ("stage", serde_json::json!(action)),
                         ("error_code", serde_json::json!(err.to_string())),

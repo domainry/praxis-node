@@ -125,7 +125,9 @@ pub async fn trace_middleware(
         .filter(|s| !s.is_empty() && s.len() <= 64);
 
     let start_ns = now_unix_nanos();
-    let mut resp = next.run(req).await;
+    let mut resp = crate::bizlog::CURRENT_TRACE_ID
+        .scope(trace_id.clone(), next.run(req))
+        .await;
     let end_ns = now_unix_nanos();
     let status_code = resp.status().as_u16();
 
