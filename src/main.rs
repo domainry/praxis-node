@@ -19,6 +19,7 @@ mod member_gate;
 #[cfg(target_os="linux")]
 mod member_worker;
 mod network_policy;
+mod otlp_trace;
 mod relay;
 mod runtime_gateway;
 mod runtime_proxy;
@@ -540,7 +541,11 @@ async fn main() -> Result<()> {
             monitoring,
         ),
         local_api_token,
-    );
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        otlp_trace::OtlpTracer::from_env("praxis-node"),
+        otlp_trace::trace_middleware,
+    ));
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), NODE_PORT);
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(%address, "Praxis Node started");
