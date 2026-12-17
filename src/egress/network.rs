@@ -1,11 +1,21 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+const BLOCKED_CLOUD_METADATA_HOSTS: &[&str] = &[
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.tencentyun.com",
+    "metadata.azure.internal",
+    "instance-data.ec2.internal",
+];
+
 pub(super) fn canonical_hostname(value: &str) -> Option<String> {
     let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
     if value.is_empty()
         || value.len() > 253
         || value == "localhost"
         || value.ends_with(".localhost")
+        || BLOCKED_CLOUD_METADATA_HOSTS.contains(&value.as_str())
+        || value.ends_with(".internal")
         || !value.contains('.')
         || !value.is_ascii()
     {
