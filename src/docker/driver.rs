@@ -902,6 +902,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
             Some(self.member_lock(id).lock().await)
         } else { None };
         let started_at = std::time::Instant::now();
+        let start_ns = crate::otlp_trace::now_unix_nanos_public();
         let (command_id, runtime_id, command_tp) = match &command {
             RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
             RuntimeLifecycleCommand::Start(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
@@ -910,11 +911,14 @@ impl RuntimeDriver for DockerRuntimeDriver {
             RuntimeLifecycleCommand::Renew(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
             RuntimeLifecycleCommand::Inspect(c) => (c.command_id.0.clone(), c.runtime_id.0.clone(), c.traceparent.clone()),
         };
-        let trace_id = command_tp
+        let parsed_tp = command_tp
             .as_deref()
-            .and_then(crate::otlp_trace::parse_traceparent)
-            .map(|(tid, _)| tid)
+            .and_then(crate::otlp_trace::parse_traceparent);
+        let trace_id = parsed_tp
+            .as_ref()
+            .map(|(tid, _)| tid.clone())
             .or_else(current_trace_id);
+        let parent_span_id = parsed_tp.map(|(_, pid)| pid);
         let kind = match &command {
             RuntimeLifecycleCommand::Create(_) => "create",
             RuntimeLifecycleCommand::Start(_) => "start",
@@ -948,6 +952,20 @@ impl RuntimeDriver for DockerRuntimeDriver {
             Some(tid) => crate::bizlog::CURRENT_TRACE_ID.scope(tid.clone(), exec_fut).await,
             None => exec_fut.await,
         };
+        let end_ns = crate::otlp_trace::now_unix_nanos_public();
+        if let Some(tid) = trace_id.as_deref() {
+            if state_changing || result.is_err() {
+                crate::otlp_trace::emit_command_span(
+                    tid,
+                    parent_span_id.as_deref(),
+                    &format!("node.runtime.{kind}"),
+                    &format!("/node/runtime/{kind}"),
+                    start_ns,
+                    end_ns,
+                    result.is_ok(),
+                );
+            }
+        }
         let duration_ms = started_at.elapsed().as_millis() as u64;
         match &result {
             Ok(_) if state_changing => {
@@ -1000,12 +1018,20 @@ impl RuntimeDriver for DockerRuntimeDriver {
     async fn execute_snapshot(&self, command: SnapshotCommand) -> Result<Snapshot> {
         ensure!(!self.node_id.0.starts_with("pool-"), "operation requires a member-scoped storage worker");
         let started_at = std::time::Instant::now();
-        let command_id = match &command {
-            SnapshotCommand::Create(c) => c.command_id.0.clone(),
-            SnapshotCommand::Delete(c) => c.command_id.0.clone(),
-            SnapshotCommand::Inspect(c) => c.command_id.0.clone(),
+        let start_ns = crate::otlp_trace::now_unix_nanos_public();
+        let (command_id, command_tp) = match &command {
+            SnapshotCommand::Create(c) => (c.command_id.0.clone(), c.traceparent.clone()),
+            SnapshotCommand::Delete(c) => (c.command_id.0.clone(), c.traceparent.clone()),
+            SnapshotCommand::Inspect(c) => (c.command_id.0.clone(), c.traceparent.clone()),
         };
-        let trace_id = current_trace_id();
+        let parsed_tp = command_tp
+            .as_deref()
+            .and_then(crate::otlp_trace::parse_traceparent);
+        let trace_id = parsed_tp
+            .as_ref()
+            .map(|(tid, _)| tid.clone())
+            .or_else(current_trace_id);
+        let parent_span_id = parsed_tp.map(|(_, pid)| pid);
         let action = match &command {
             SnapshotCommand::Create(_) => "create",
             SnapshotCommand::Delete(_) => "delete",
@@ -1016,11 +1042,31 @@ impl RuntimeDriver for DockerRuntimeDriver {
             SnapshotCommand::Create(_) | SnapshotCommand::Delete(_)
         );
         let records_snapshot = matches!(&command, SnapshotCommand::Create(_));
-        let result = match command {
-            SnapshotCommand::Create(command) => self.create_snapshot(command).await,
-            SnapshotCommand::Delete(command) => self.delete_snapshot(command).await,
-            SnapshotCommand::Inspect(command) => self.inspect_snapshot(command).await,
+        let exec_fut = async {
+            match command {
+                SnapshotCommand::Create(command) => self.create_snapshot(command).await,
+                SnapshotCommand::Delete(command) => self.delete_snapshot(command).await,
+                SnapshotCommand::Inspect(command) => self.inspect_snapshot(command).await,
+            }
         };
+        let result = match &trace_id {
+            Some(tid) => crate::bizlog::CURRENT_TRACE_ID.scope(tid.clone(), exec_fut).await,
+            None => exec_fut.await,
+        };
+        let end_ns = crate::otlp_trace::now_unix_nanos_public();
+        if let Some(tid) = trace_id.as_deref() {
+            if state_changing || result.is_err() {
+                crate::otlp_trace::emit_command_span(
+                    tid,
+                    parent_span_id.as_deref(),
+                    &format!("node.snapshot.{action}"),
+                    &format!("/node/snapshot/{action}"),
+                    start_ns,
+                    end_ns,
+                    result.is_ok(),
+                );
+            }
+        }
         let duration_ms = started_at.elapsed().as_millis() as u64;
         match &result {
             Ok(_) if state_changing => {

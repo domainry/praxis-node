@@ -35,13 +35,60 @@ fn is_sensitive_key(key: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-fn sanitize_ascii_str(key: &str, input: &str) -> String {
-    if input.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\t') {
+fn redact_secret_substrings(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let markers = [
+        "bearer ",
+        "postgres://",
+        "postgresql://",
+        "cookie:",
+        "sk-",
+        "x-amz-signature=",
+        "password=",
+        "secret=",
+        "token=",
+    ];
+    if !markers.iter().any(|m| lower.contains(m)) {
         return input.to_string();
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for part in input.split_whitespace() {
+        let lp = part.to_ascii_lowercase();
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if lp == "bearer" || lp == "cookie:" {
+            out.push(part.to_string());
+            redact_next = true;
+            continue;
+        }
+        if lp.starts_with("postgres://")
+            || lp.starts_with("postgresql://")
+            || lp.starts_with("sk-")
+            || lp.contains("x-amz-signature=")
+            || lp.contains("password=")
+            || lp.contains("secret=")
+            || lp.contains("token=")
+        {
+            out.push("[REDACTED]".to_string());
+        } else {
+            out.push(part.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+fn sanitize_ascii_str(key: &str, input: &str) -> String {
+    let redacted = redact_secret_substrings(input);
+    if redacted.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\t') {
+        return redacted;
+    }
+    let mut out = String::with_capacity(redacted.len());
     let mut last_space = false;
-    for ch in input.chars() {
+    for ch in redacted.chars() {
         if ch.is_ascii() && (ch as u32) >= 0x20 && (ch as u32) <= 0x7E {
             if ch == ' ' {
                 if !last_space {
@@ -69,9 +116,27 @@ fn sanitize_ascii_str(key: &str, input: &str) -> String {
     }
 }
 
-fn sanitize_value(key: &str, value: &Value) -> Value {
+fn sanitize_value_depth(key: &str, value: &Value, depth: usize) -> Value {
+    if depth > 6 {
+        return Value::String("[TRUNCATED]".to_string());
+    }
     match value {
         Value::String(s) => Value::String(sanitize_ascii_str(key, s)),
+        Value::Object(map) => {
+            let mut clean = Map::new();
+            for (nk, nv) in map {
+                if nk.is_empty() || is_sensitive_key(nk) {
+                    continue;
+                }
+                clean.insert(nk.clone(), sanitize_value_depth(nk, nv, depth + 1));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| sanitize_value_depth(key, item, depth + 1))
+                .collect(),
+        ),
         _ => value.clone(),
     }
 }
@@ -98,7 +163,7 @@ pub(crate) fn format_biz_event(
         if k.is_empty() || is_sensitive_key(k) {
             continue;
         }
-        obj.insert((*k).to_string(), sanitize_value(k, v));
+        obj.insert((*k).to_string(), sanitize_value_depth(k, v, 0));
     }
     Value::Object(obj).to_string()
 }
@@ -144,6 +209,25 @@ mod tests {
         assert_eq!(parsed["duration_ms"], 420);
         assert!(parsed.get("secret_key").is_none());
         assert!(parsed.get("access_token").is_none());
+    }
+
+    #[test]
+    fn redacts_nested_objects_and_inline_secret_substrings() {
+        let line = format_biz_event(
+            "ERROR",
+            "praxis-node",
+            "node.runtime.command_failed",
+            None,
+            &[
+                ("error_code", json!("failed Bearer eyJsecret123 with postgres://u:pw@db/praxis")),
+                ("nested", json!({"safe": "ok", "api_key": "sk-drop9999", "msg": "rejected sk-inline8888"})),
+            ],
+        );
+        assert!(!line.contains("eyJsecret123"));
+        assert!(!line.contains("u:pw@db"));
+        assert!(!line.contains("sk-drop9999"));
+        assert!(!line.contains("sk-inline8888"));
+        assert!(line.contains("[REDACTED]"));
     }
 
     #[test]

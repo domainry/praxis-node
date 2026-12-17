@@ -207,6 +207,7 @@ async fn signed_allocation() -> anyhow::Result<()> {
                     lease: record.runtime.lease,
                     reason: "fixture cleanup".into(),
                     sleep: false,
+                    traceparent: None,
                 }))
                 .await?;
         }
@@ -288,16 +289,19 @@ async fn signed_allocation() -> anyhow::Result<()> {
             2 => RuntimeLifecycleCommand::Inspect(InspectRuntimeCommand {
                 runtime_id: claim.runtime_id.clone(),
                 command_id: CommandId("inspect".into()),
+                traceparent: None,
             }),
             3 => RuntimeLifecycleCommand::Stop(StopRuntimeCommand {
                 lease: claim.clone(),
                 command_id: CommandId("stop".into()),
                 reason: "test".into(),
                 sleep: false,
+                traceparent: None,
             }),
             _ => RuntimeLifecycleCommand::Delete(DeleteRuntimeCommand {
                 lease: claim.clone(),
                 command_id: CommandId("remove".into()),
+                traceparent: None,
             }),
         };
         if i == 1 && !pressure_tested && !upgrade {
@@ -594,6 +598,7 @@ fn signed_commands(
                 command_id: CommandId(format!("create-{}", claim.runtime_id.0)),
                 spec: stored.runtime.spec.clone(),
                 lease: claim.clone(),
+                traceparent: None,
             })),
             NodeCommand::Runtime(RuntimeLifecycleCommand::Start(StartRuntimeCommand {
                 command_id: CommandId(format!("start-{}", claim.runtime_id.0)),
@@ -608,6 +613,7 @@ fn signed_commands(
                     execution_profile: "test".into(),
                     expires_at: claim.expires_at,
                 },
+                traceparent: None,
             })),
         ],
         authentication: ControlCommandAuthentication {

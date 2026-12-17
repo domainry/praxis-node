@@ -13,10 +13,45 @@ use std::{
     hash::{BuildHasher, Hasher},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static GLOBAL_COMMAND_TRACER: OnceLock<OtlpTracer> = OnceLock::new();
+
+pub(crate) fn now_unix_nanos_public() -> u128 {
+    now_unix_nanos()
+}
+
+pub(crate) fn emit_command_span(
+    trace_id: &str,
+    parent_span_id: Option<&str>,
+    name: &str,
+    path: &str,
+    start_ns: u128,
+    end_ns: u128,
+    ok: bool,
+) {
+    if trace_id.len() != 32 {
+        return;
+    }
+    let tracer = GLOBAL_COMMAND_TRACER.get_or_init(|| OtlpTracer::from_env("praxis-node"));
+    if let Some(tx) = &tracer.tx {
+        let _ = tx.try_send(SpanRecord {
+            trace_id: trace_id.to_string(),
+            span_id: random_hex_8(),
+            parent_span_id: parent_span_id.map(ToString::to_string),
+            name: name.to_string(),
+            method: "COMMAND".to_string(),
+            path: path.to_string(),
+            status_code: if ok { 200 } else { 500 },
+            tenant_id: None,
+            start_ns,
+            end_ns,
+        });
+    }
+}
 use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
