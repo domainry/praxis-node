@@ -1,6 +1,7 @@
 mod access;
 mod api;
 mod artifact_upload;
+mod bizlog;
 mod capabilities;
 mod cleanup;
 mod data_mount;

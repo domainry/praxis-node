@@ -20,6 +20,7 @@ use super::{
     RUNTIME_ID_LABEL, RUNTIME_PORT, RuntimeCommandOutput, RuntimeDriver,
 };
 use crate::artifact_upload::ArtifactUploader;
+use crate::bizlog::log_biz_event;
 use crate::host_firewall::{HostFirewallObservation, HostFirewallVerifier};
 use crate::monitoring::{NodeMonitoring, SloOperation};
 use crate::runtime_proxy::InternalRuntimeProxyRegistry;
@@ -753,23 +754,22 @@ impl DockerRuntimeDriver {
         }
         let network_name = runtime_network_name(&stored.runtime.runtime_id)?;
         if network_exists(&network_name).await {
-            self.verify_runtime_network(&stored).await?;
-            docker(&[
-                "network",
-                "disconnect",
-                &network_name,
-                EGRESS_BROKER_CONTAINER,
-            ])
-            .await?;
+            let raw = docker(&["network", "inspect", "--format", "{{json .}}", &network_name]).await?;
+            let bridge = super::validation::validate_network_removal(
+                &raw,
+                &self.network_expectation(&stored, &network_name),
+            )?;
             for service in DevelopmentService::ALL {
-                if let Some(container) = self.development_service_container(service) {
-                    let result = docker(&["network", "disconnect", &network_name, container]).await;
-                    if !service.ignore_disconnect_error() {
-                        result?;
-                    }
+                if let Some(container) = self.development_service_container(service)
+                    && bridge.has_container(container)
+                {
+                    docker(&["network", "disconnect", bridge.id(), container]).await?;
                 }
             }
-            docker(&["network", "rm", &network_name]).await?;
+            if bridge.has_container(EGRESS_BROKER_CONTAINER) {
+                docker(&["network", "disconnect", bridge.id(), EGRESS_BROKER_CONTAINER]).await?;
+            }
+            docker(&["network", "rm", bridge.id()]).await?;
         }
         self.internal_proxies.remove(&stored.container_name).await;
         if let Ok(mut refs) = self.image_refs.lock() {
@@ -900,6 +900,14 @@ impl RuntimeDriver for DockerRuntimeDriver {
             Some(self.member_lock(id).lock().await)
         } else { None };
         let started_at = std::time::Instant::now();
+        let runtime_id = match &command {
+            RuntimeLifecycleCommand::Create(c) => c.lease.runtime_id.0.clone(),
+            RuntimeLifecycleCommand::Start(c) => c.lease.runtime_id.0.clone(),
+            RuntimeLifecycleCommand::Stop(c) => c.lease.runtime_id.0.clone(),
+            RuntimeLifecycleCommand::Delete(c) => c.lease.runtime_id.0.clone(),
+            RuntimeLifecycleCommand::Renew(c) => c.lease.runtime_id.0.clone(),
+            RuntimeLifecycleCommand::Inspect(c) => c.runtime_id.0.clone(),
+        };
         let kind = match &command {
             RuntimeLifecycleCommand::Create(_) => "create",
             RuntimeLifecycleCommand::Start(_) => "start",
@@ -908,6 +916,13 @@ impl RuntimeDriver for DockerRuntimeDriver {
             RuntimeLifecycleCommand::Delete(_) => "delete",
             RuntimeLifecycleCommand::Inspect(_) => "inspect",
         };
+        let state_changing = matches!(
+            &command,
+            RuntimeLifecycleCommand::Create(_)
+                | RuntimeLifecycleCommand::Start(_)
+                | RuntimeLifecycleCommand::Stop(_)
+                | RuntimeLifecycleCommand::Delete(_)
+        );
         let records_ensure = matches!(
             &command,
             RuntimeLifecycleCommand::Create(_) | RuntimeLifecycleCommand::Start(_)
@@ -920,10 +935,44 @@ impl RuntimeDriver for DockerRuntimeDriver {
             RuntimeLifecycleCommand::Delete(command) => self.delete(command).await,
             RuntimeLifecycleCommand::Inspect(command) => self.inspect(command).await,
         };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        match &result {
+            Ok(_) if state_changing => {
+                log_biz_event(
+                    "INFO",
+                    "praxis-node",
+                    "node.runtime.command_completed",
+                    None,
+                    &[
+                        ("node_id", serde_json::json!(self.node_id.0)),
+                        ("runtime_id", serde_json::json!(runtime_id)),
+                        ("command", serde_json::json!(kind)),
+                        ("duration_ms", serde_json::json!(duration_ms)),
+                    ],
+                );
+            }
+            Err(err) => {
+                log_biz_event(
+                    "ERROR",
+                    "praxis-node",
+                    "node.runtime.command_failed",
+                    None,
+                    &[
+                        ("node_id", serde_json::json!(self.node_id.0)),
+                        ("runtime_id", serde_json::json!(runtime_id)),
+                        ("command", serde_json::json!(kind)),
+                        ("stage", serde_json::json!(kind)),
+                        ("error_code", serde_json::json!(err.to_string())),
+                        ("duration_ms", serde_json::json!(duration_ms)),
+                    ],
+                );
+            }
+            Ok(_) => {}
+        }
         tracing::info!(
             kind,
             ok = result.is_ok(),
-            duration_ms = started_at.elapsed().as_millis() as u64,
+            duration_ms,
             "Runtime lifecycle command completed"
         );
         if records_ensure {
@@ -935,12 +984,54 @@ impl RuntimeDriver for DockerRuntimeDriver {
 
     async fn execute_snapshot(&self, command: SnapshotCommand) -> Result<Snapshot> {
         ensure!(!self.node_id.0.starts_with("pool-"), "operation requires a member-scoped storage worker");
+        let started_at = std::time::Instant::now();
+        let action = match &command {
+            SnapshotCommand::Create(_) => "create",
+            SnapshotCommand::Delete(_) => "delete",
+            SnapshotCommand::Inspect(_) => "inspect",
+        };
+        let state_changing = matches!(
+            &command,
+            SnapshotCommand::Create(_) | SnapshotCommand::Delete(_)
+        );
         let records_snapshot = matches!(&command, SnapshotCommand::Create(_));
         let result = match command {
             SnapshotCommand::Create(command) => self.create_snapshot(command).await,
             SnapshotCommand::Delete(command) => self.delete_snapshot(command).await,
             SnapshotCommand::Inspect(command) => self.inspect_snapshot(command).await,
         };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        match &result {
+            Ok(_) if state_changing => {
+                log_biz_event(
+                    "INFO",
+                    "praxis-node",
+                    "node.snapshot.completed",
+                    None,
+                    &[
+                        ("node_id", serde_json::json!(self.node_id.0)),
+                        ("action", serde_json::json!(action)),
+                        ("duration_ms", serde_json::json!(duration_ms)),
+                    ],
+                );
+            }
+            Err(err) => {
+                log_biz_event(
+                    "ERROR",
+                    "praxis-node",
+                    "node.snapshot.failed",
+                    None,
+                    &[
+                        ("node_id", serde_json::json!(self.node_id.0)),
+                        ("action", serde_json::json!(action)),
+                        ("stage", serde_json::json!(action)),
+                        ("error_code", serde_json::json!(err.to_string())),
+                        ("duration_ms", serde_json::json!(duration_ms)),
+                    ],
+                );
+            }
+            Ok(_) => {}
+        }
         if records_snapshot {
             self.monitoring
                 .record_operation(SloOperation::Snapshot, result.is_ok());
