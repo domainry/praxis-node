@@ -1036,10 +1036,22 @@ impl RuntimeDriver for DockerRuntimeDriver {
         ensure!(!self.node_id.0.starts_with("pool-"), "operation requires a member-scoped storage worker");
         let started_at = std::time::Instant::now();
         let start_ns = crate::otlp_trace::now_unix_nanos_public();
-        let (command_id, command_tp) = match &command {
-            SnapshotCommand::Create(c) => (c.command_id.0.clone(), c.traceparent.clone()),
-            SnapshotCommand::Delete(c) => (c.command_id.0.clone(), c.traceparent.clone()),
-            SnapshotCommand::Inspect(c) => (c.command_id.0.clone(), c.traceparent.clone()),
+        let extract_tenant = |owner_key: &str| -> Option<String> {
+            let trimmed = owner_key.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.split(':').next().unwrap_or(trimmed).to_string())
+            }
+        };
+        let (command_id, command_tp, tenant_id) = match &command {
+            SnapshotCommand::Create(c) => (
+                c.command_id.0.clone(),
+                c.traceparent.clone(),
+                extract_tenant(&c.lease.runtime_owner_key.0),
+            ),
+            SnapshotCommand::Delete(c) => (c.command_id.0.clone(), c.traceparent.clone(), None),
+            SnapshotCommand::Inspect(c) => (c.command_id.0.clone(), c.traceparent.clone(), None),
         };
         let parsed_tp = command_tp
             .as_deref()
@@ -1076,7 +1088,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
                 crate::otlp_trace::emit_command_span(
                     tid,
                     parent_span_id.as_deref(),
-                    None,
+                    tenant_id.as_deref(),
                     &format!("node.snapshot.{action}"),
                     &format!("/node/snapshot/{action}"),
                     start_ns,
@@ -1099,6 +1111,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     trace_id.as_deref(),
                     &[
                         ("span_id", serde_json::json!(emitted_span_id.as_deref().unwrap_or(""))),
+                        ("tenant_id", serde_json::json!(tenant_id.as_deref().unwrap_or(""))),
                         ("node_id", serde_json::json!(self.node_id.0)),
                         ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),
@@ -1114,6 +1127,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     trace_id.as_deref(),
                     &[
                         ("span_id", serde_json::json!(emitted_span_id.as_deref().unwrap_or(""))),
+                        ("tenant_id", serde_json::json!(tenant_id.as_deref().unwrap_or(""))),
                         ("node_id", serde_json::json!(self.node_id.0)),
                         ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),
