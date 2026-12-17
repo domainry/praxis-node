@@ -18,18 +18,21 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 futures-util = "0.3"
 getrandom = "0.4"
 hmac = "0.12"
+http-body-util = "0.1.5"
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
 praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "9.6.0", rev = "874992798d82fd13dc0118d3aff0501ae3a2c965" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "2.6.1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["io"] }
+tower-service = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 url = "2"
@@ -41,4 +44,7 @@ windows = { version = "0.58.0", features = ["Win32_Storage_FileSystem", "Win32_S
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[patch."https://github.com/domainry/praxis-protocol"]
+praxis-protocol = { path = "../praxis-protocol" }
 

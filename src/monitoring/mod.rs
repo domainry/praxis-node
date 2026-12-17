@@ -1,6 +1,8 @@
 mod collector;
 mod contract;
 mod openmetrics;
+mod runtime_samples;
+pub(crate) use runtime_samples::runtime_samples;
 
 #[cfg(test)]
 mod tests;

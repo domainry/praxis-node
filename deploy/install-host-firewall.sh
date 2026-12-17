@@ -6,7 +6,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 if [ "$(uname -s)" != Linux ]; then
-  echo "Praxis Runtime host firewall is only installed on Linux Docker hosts" >&2
+  echo "Praxis Runtime host firewall is only installed on Linux hosts" >&2
   exit 1
 fi
 
@@ -26,8 +26,7 @@ trap 'rm -f "$temporary_service" "$temporary_timer"' EXIT
 cat > "$temporary_service" <<EOF
 [Unit]
 Description=Praxis Runtime host firewall reconciliation
-After=docker.service
-Requires=docker.service
+After=network-pre.target
 
 [Service]
 Type=oneshot

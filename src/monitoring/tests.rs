@@ -1,7 +1,7 @@
 use super::collector::{DependencyKind, NodeMonitoring, SloOperation};
 use super::contract::{CapacityObservation, OwnerDescriptor, QueueObservation};
 use super::write_openmetrics;
-use crate::state::PostgresNodeStateRepository;
+use crate::state::SqliteNodeStateRepository;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -170,11 +170,9 @@ fn recorder_keeps_only_bounded_non_identifying_facts() {
 
 #[tokio::test]
 async fn snapshot_contains_only_aggregate_low_sensitivity_facts() {
-    let Some(pool) = crate::database::test_pool().await else {
-        return;
-    };
+    let pool = crate::database::test_pool().await;
     let directory = test_directory("aggregate-snapshot");
-    let store = PostgresNodeStateRepository::open(&directory, pool.clone())
+    let store = SqliteNodeStateRepository::open(&directory, pool.clone())
         .await
         .unwrap();
     let monitoring = NodeMonitoring::new(false);
@@ -211,7 +209,7 @@ async fn snapshot_contains_only_aggregate_low_sensitivity_facts() {
     assert!(encoded.len() < 64 * 1024);
 
     drop(store);
-    crate::database::close_test_pool(pool).await;
+    pool.close().await;
     let _ = std::fs::remove_dir_all(directory);
 }
 

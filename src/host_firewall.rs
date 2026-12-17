@@ -252,7 +252,7 @@ mod tests {
         for boundary in [
             "runtime_input iifname \\\"$bridge\\\" counter drop",
             "runtime_forward iifname \\\"$bridge\\\" oifname != \\\"$bridge\\\" counter drop",
-            "Praxis Runtime cannot reach the Docker host",
+            "Praxis Runtime cannot reach the host",
             "Praxis Runtime cannot leave its dedicated bridge",
             "\"$nft_bin\" --check -f \"$rules_file\"",
             "hostInputDeniedPackets",

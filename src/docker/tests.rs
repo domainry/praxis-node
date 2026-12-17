@@ -231,7 +231,7 @@ fn runtime_create_plan_keeps_host_and_privileged_controls_out() {
     );
     let arguments = RuntimeCreatePlan::new(
         workload,
-        RuntimeResourceFlags::new("1.000", "1073741824", "256"),
+        RuntimeResourceFlags::new("1.000", "3", "1073741824", "256"),
         "http://172.30.0.2:32100",
         "registry.example/runtime@sha256:digest",
     )
@@ -265,6 +265,7 @@ fn runtime_create_plan_keeps_host_and_privileged_controls_out() {
     assert!(has_pair(&arguments, "--memory", "1073741824"));
     assert!(has_pair(&arguments, "--memory-swap", "1073741824"));
     assert!(has_pair(&arguments, "--cpus", "1.000"));
+    assert!(has_pair(&arguments, "--cpuset-cpus", "3"));
     assert!(has_pair(
         &arguments,
         "--env",
@@ -371,7 +372,7 @@ fn runtime_create_plan_mounts_only_public_admission_trust() {
     );
     let arguments = RuntimeCreatePlan::new(
         workload,
-        RuntimeResourceFlags::new("1.000", "1073741824", "256"),
+        RuntimeResourceFlags::new("1.000", "3", "1073741824", "256"),
         "http://172.30.0.2:32100",
         "registry.example/runtime@sha256:digest",
     )
@@ -403,7 +404,7 @@ fn runtime_create_plan_pins_development_service_aliases() {
     );
     let arguments = RuntimeCreatePlan::new(
         workload,
-        RuntimeResourceFlags::new("1.000", "1073741824", "256"),
+        RuntimeResourceFlags::new("1.000", "3", "1073741824", "256"),
         "http://172.30.0.2:32100",
         "registry.example/runtime@sha256:digest",
     )
@@ -634,6 +635,7 @@ fn runtime_container_security_is_revalidated_from_docker_inspect() {
         workload,
         "registry.example/runtime@sha256:digest",
         &resources,
+        &[3],
         "127.0.0.1".parse().unwrap(),
         "http://172.30.0.2:32100",
         RuntimeImageDefaults::new(&image_environment, &image_entrypoint, &[]),
@@ -715,7 +717,7 @@ fn runtime_container_security_is_revalidated_from_docker_inspect() {
         "LogConfig": {"Type": "none", "Config": {}},
         "Memory": 1073741824_i64,
         "MemorySwap": 1073741824_i64,
-        "NanoCpus": 1000000000_i64,
+        "NanoCpus": 1000000000_i64,"CpusetCpus":"3",
         "PidsLimit": 256,
         "Ulimits": [
             {"Name": "core", "Soft": 0, "Hard": 0},
@@ -833,6 +835,8 @@ fn runtime_container_security_is_revalidated_from_docker_inspect() {
             "/HostConfig/ExtraHosts",
             serde_json::json!(["host.docker.internal:host-gateway"]),
         ),
+        changed("/HostConfig/CpusetCpus", serde_json::json!("2")),
+        changed("/HostConfig/CpusetCpus", serde_json::json!("3-4")),
         changed("/HostConfig/MemorySwap", serde_json::json!(-1)),
         changed("/HostConfig/LogConfig/Type", serde_json::json!("json-file")),
         changed(
@@ -920,6 +924,7 @@ fn runtime_container_security_is_revalidated_from_docker_inspect() {
             workload,
             "registry.example/runtime@sha256:digest",
             &resources,
+            &[3],
             "127.0.0.1".parse().unwrap(),
             "http://172.30.0.2:32100",
             RuntimeImageDefaults::new(&image_env, &image_entrypoint, &[]),
@@ -986,4 +991,25 @@ fn has_pair(arguments: &[String], key: &str, value: &str) -> bool {
     arguments
         .windows(2)
         .any(|pair| pair[0] == key && pair[1] == value)
+}
+
+#[test]
+fn podman_host_requires_rootless_seccomp_crun_and_delegation() {
+    let info = serde_json::json!({
+        "host": {
+            "security": {"rootless":true, "seccompEnabled":true, "seccompProfilePath":super::PODMAN_SECCOMP_PATH},
+            "ociRuntime": {"name":"crun"},
+            "cgroupVersion":"v2", "cgroupManager":"systemd",
+            "cgroupControllers":["cpu","memory","pids","cpuset"]
+        }
+    });
+    let check = |v: &serde_json::Value| super::validation::validate_podman_host(&v.to_string());
+    check(&info).unwrap();
+    for field in ["/host/security/seccompProfilePath", "/host/security/rootless", "/host/security/seccompEnabled",
+                  "/host/ociRuntime/name", "/host/cgroupVersion",
+                  "/host/cgroupManager", "/host/cgroupControllers/3"] {
+        let mut changed = info.clone();
+        *changed.pointer_mut(field).unwrap() = serde_json::Value::Null;
+        assert!(check(&changed).is_err(), "{field}");
+    }
 }

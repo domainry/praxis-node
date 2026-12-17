@@ -20,6 +20,14 @@ pub struct ControlCommandVerifier {
 }
 
 impl ControlCommandVerifier {
+    pub(crate) fn verify_member(&self,node:&str,nonce:&str,key_id:&str,signature:&str,body:&[u8])->Result<()> {
+        let key=self.keys.get(key_id).context("untrusted member command key")?;
+        let sig=Signature::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature)?)?;
+        let mut message=zeroize::Zeroizing::new(format!("praxis-member-request-v1\n{node}\n{nonce}\n").into_bytes());
+        message.extend_from_slice(body);
+        key.verify_strict(&message,&sig).context("invalid member command signature")
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let payload = crate::secure_file::read_public_bytes(
             path,

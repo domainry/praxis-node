@@ -207,6 +207,9 @@ impl DockerContainerInspection {
 
 #[derive(Deserialize)]
 pub(super) struct DockerContainerState {
+    #[cfg(target_os = "linux")]
+    #[serde(rename = "Pid", default)]
+    pub(super) pid: u32,
     #[serde(rename = "Running")]
     running: bool,
     #[serde(rename = "StartedAt")]
@@ -375,6 +378,8 @@ pub(super) struct DockerContainerHostConfig {
     memory_swap: i64,
     #[serde(rename = "NanoCpus")]
     nano_cpus: i64,
+    #[serde(rename = "CpusetCpus", default)]
+    pub(super) cpu_set: String,
     #[serde(rename = "PidsLimit")]
     pids_limit: Option<i64>,
     #[serde(rename = "Ulimits", default)]
@@ -698,6 +703,7 @@ pub(super) struct RuntimeContainerExpectation<'a> {
     workload: RuntimeWorkload<'a>,
     image: &'a str,
     resources: &'a RuntimeResources,
+    pub(super) cpu_set: &'a [i64],
     bind_address: IpAddr,
     egress_proxy_url: &'a str,
     image_defaults: RuntimeImageDefaults<'a>,
@@ -711,6 +717,7 @@ impl<'a> RuntimeContainerExpectation<'a> {
         workload: RuntimeWorkload<'a>,
         image: &'a str,
         resources: &'a RuntimeResources,
+        cpu_set: &'a [i64],
         bind_address: IpAddr,
         egress_proxy_url: &'a str,
         image_defaults: RuntimeImageDefaults<'a>,
@@ -719,6 +726,7 @@ impl<'a> RuntimeContainerExpectation<'a> {
             workload,
             image,
             resources,
+            cpu_set,
             bind_address,
             egress_proxy_url,
             image_defaults,

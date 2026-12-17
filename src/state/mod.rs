@@ -1,9 +1,19 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod member_audit;
+mod space;
+pub use space::VolumeSpace;
+mod capacity;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod cgroup;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod member_accounts;
+pub use capacity::{Capacity, parse_cpus};
 mod cipher;
-mod postgres;
+mod sqlite;
 #[cfg(test)]
 mod tests;
 
-pub use postgres::PostgresNodeStateRepository;
+pub use sqlite::SqliteNodeStateRepository;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -71,6 +81,34 @@ impl OperationOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitEvent {
+    pub sequence: i64,
+    pub runtime_id: String,
+    pub fencing_revision: i64,
+    pub event_id: String,
+    pub runtime_owner_key: String,
+    pub active: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumePressureEvent {
+    pub sequence: i64,
+    pub runtime_id: String,
+    pub fencing_revision: i64,
+    pub event_id: String,
+    pub volume_name: String,
+    pub runtime_owner_key: String,
+    pub previous_level: i64,
+    pub level: i64,
+    pub bytes_free: u64,
+    pub inodes_free: u64,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeOperationRecord {
     pub operation_id: String,
@@ -87,6 +125,17 @@ pub trait NodeStateRepository: Send + Sync {
     async fn node_id(&self) -> Result<NodeId>;
     async fn resolve_node_id(&self, configured: Option<String>) -> Result<NodeId>;
     async fn claim_lease(&self, lease: &RuntimeLease) -> Result<()>;
+    async fn reserve_runtime(&self, stored: &StoredRuntime, capacity: &Capacity) -> Result<()>;
+    async fn record_space(&self, stored: &StoredRuntime, space: VolumeSpace) -> Result<i64>;
+    async fn volume_pressure_level(&self, volume_name: &str, owner_key: &str) -> Result<i64>;
+    async fn record_limit_check(&self, stored: &StoredRuntime, failed: bool) -> Result<()>;
+    async fn pending_limit_events(&self) -> Result<Vec<LimitEvent>>;
+    async fn ack_limit_event(&self, id: &str) -> Result<()>;
+    async fn pending_volume_pressure_events(&self) -> Result<Vec<VolumePressureEvent>>;
+    async fn mark_volume_pressure_event_delivered(&self, event_id: &str) -> Result<()>;
+    async fn record_owner_volume(&self, volume_name: &str, owner_key: &str) -> Result<()>;
+    async fn is_known_owner_volume(&self, volume_name: &str, owner_key: &str) -> Result<bool>;
+    async fn cpu_set(&self, id: &RuntimeId) -> Result<Vec<i64>>;
     async fn save_runtime(&self, stored: &StoredRuntime) -> Result<()>;
     async fn runtime(&self, runtime_id: &RuntimeId) -> Result<Option<StoredRuntime>>;
     async fn cleanup_deleted_runtimes(&self) -> Result<()>;

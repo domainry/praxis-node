@@ -1,25 +1,40 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{
     Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderName, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
+};
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, Full};
+use hyper_util::{
+    client::legacy::{
+        Client,
+        connect::{Connected, Connection},
+    },
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::process::Command;
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Semaphore, oneshot};
-use tokio_util::io::ReaderStream;
-use zeroize::Zeroizing;
+use tokio::time::{Instant, timeout_at};
+use tower_service::Service;
 
 const MAX_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 64;
-const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RESPONSE_HEADERS: usize = 128;
 
 struct ActiveRuntimeProxy {
@@ -42,7 +57,7 @@ pub struct InternalRuntimeProxyRegistry {
 
 #[derive(Clone)]
 struct ProxyState {
-    container_name: Arc<str>,
+    client: Client<ContainerConnector, Full<axum::body::Bytes>>,
     permits: Arc<Semaphore>,
 }
 
@@ -60,7 +75,7 @@ impl InternalRuntimeProxyRegistry {
             .context("failed to read loopback Runtime proxy address")?
             .port();
         let state = ProxyState {
-            container_name: Arc::from(container_name),
+            client: container_client(container_name),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         };
         let app = Router::new().fallback(proxy_request).with_state(state);
@@ -92,7 +107,7 @@ async fn proxy_request(State(state): State<ProxyState>, request: Request) -> Res
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let path = request.uri().path().to_owned();
-    match forward_to_container(&state.container_name, request).await {
+    match forward_to_container(&state.client, request).await {
         Ok(response) => {
             if !response.status().is_success() {
                 tracing::warn!(%path, status = response.status().as_u16(), "Runtime loopback proxy upstream returned error status");
@@ -115,7 +130,7 @@ enum ProxyError {
 }
 
 async fn forward_to_container(
-    container_name: &str,
+    client: &Client<ContainerConnector, Full<axum::body::Bytes>>,
     request: Request,
 ) -> Result<Response, ProxyError> {
     let method = request.method().clone();
@@ -133,72 +148,173 @@ async fn forward_to_container(
     if !allowed_runtime_path(&path_and_query) {
         return Err(ProxyError::BadRequest);
     }
-    let headers = request.headers().clone();
-    let body_bytes = axum::body::to_bytes(request.into_body(), MAX_PROXY_BODY_BYTES)
+    let (mut parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_PROXY_BODY_BYTES)
         .await
         .map_err(|_| ProxyError::PayloadTooLarge)?;
-    let body_text = if body_bytes.is_empty() {
-        None
-    } else {
-        Some(std::str::from_utf8(&body_bytes).map_err(|_| ProxyError::BadRequest)?)
-    };
-    let curl_config = build_curl_config(&method, &path_and_query, &headers, body_text)
+    std::str::from_utf8(&bytes).map_err(|_| ProxyError::BadRequest)?;
+    strip_connection_headers(&mut parts.headers);
+    parts.uri = format!("http://127.0.0.1:3000{path_and_query}")
+        .parse()
         .map_err(|_| ProxyError::BadRequest)?;
+    parts.version = axum::http::Version::HTTP_11;
+    parts.extensions.clear();
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let response = timeout_at(
+        deadline,
+        client.request(Request::from_parts(parts, Full::new(bytes))),
+    )
+    .await
+    .map_err(|_| ProxyError::BadGateway("timeout"))?
+    .map_err(|_| ProxyError::BadGateway("request"))?;
+    let (mut parts, body) = response.into_parts();
+    strip_connection_headers(&mut parts.headers);
+    let stream =
+        futures_util::stream::try_unfold(body.into_data_stream(), move |mut stream| async move {
+            let item = timeout_at(deadline, stream.next())
+                .await
+                .map_err(io::Error::other)?;
+            item.transpose()
+                .map_err(io::Error::other)
+                .map(|chunk| chunk.map(|bytes| (bytes, stream)))
+        });
+    Ok(Response::from_parts(parts, Body::from_stream(stream)))
+}
 
-    let mut child = Command::new("docker")
-        .args([
-            "exec",
-            "--interactive",
-            container_name,
-            "curl",
-            "--silent",
-            "--show-error",
-            "--no-buffer",
-            "--include",
-            "--http1.1",
-            "--noproxy",
-            "*",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| ProxyError::BadGateway("spawn"))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or(ProxyError::BadGateway("stdin_take"))?;
-    stdin
-        .write_all(curl_config.as_bytes())
-        .await
-        .map_err(|_| ProxyError::BadGateway("stdin_write"))?;
-    drop(curl_config);
-    drop(stdin);
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(ProxyError::BadGateway("stdout_take"))?;
-    let mut reader = BufReader::new(stdout);
-    let (status, response_headers) = read_http_head(&mut reader)
-        .await
-        .map_err(|_| ProxyError::BadGateway("read_head"))?;
-
-    let mut builder = Response::builder().status(status);
-    for (name, value) in response_headers {
-        builder = builder.header(name, value);
+fn strip_connection_headers(headers: &mut HeaderMap) {
+    for name in [
+        "host",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "content-length",
+        "expect",
+        "upgrade",
+        "te",
+        "trailer",
+    ] {
+        headers.remove(name);
     }
-    let stream = ReaderStream::new(reader);
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
-    builder
-        .body(Body::from_stream(stream))
-        .map_err(|_| ProxyError::BadGateway("build_response"))
+}
+
+// Keep the loopback-only Runtime unreachable from the Docker network. Each registry
+// entry owns a separate pool, even though the upstream URI is identical.
+fn container_client(name: &str) -> Client<ContainerConnector, Full<axum::body::Bytes>> {
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .http1_max_headers(MAX_RESPONSE_HEADERS)
+        .build(ContainerConnector(Arc::from(name)))
+}
+
+#[derive(Clone)]
+struct ContainerConnector(Arc<str>);
+
+const LOOPBACK_PIPE: &str = r#"
+const socket = require('node:net').connect(3000, '127.0.0.1');
+socket.setNoDelay(true);
+process.stdin.pipe(socket).pipe(process.stdout);
+process.stdin.on('end', () => socket.destroy());
+socket.on('error', () => process.exit(1));
+socket.on('close', () => process.stdin.destroy());
+"#;
+
+impl Service<axum::http::Uri> for ContainerConnector {
+    type Response = TokioIo<ContainerPipe>;
+    type Error = io::Error;
+    type Future = std::future::Ready<io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: axum::http::Uri) -> Self::Future {
+        std::future::ready(self.open().map(TokioIo::new))
+    }
+}
+
+impl ContainerConnector {
+    fn open(&self) -> io::Result<ContainerPipe> {
+        let mut child = Command::new(crate::docker::container_cli())
+            .args([
+                "exec",
+                "--interactive",
+                &self.0,
+                "/usr/bin/node",
+                "-e",
+                LOOPBACK_PIPE,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let reader = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?;
+        let writer = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        #[cfg(test)]
+        let reader_id = child.id().unwrap();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(ContainerPipe {
+            #[cfg(test)]
+            reader_id,
+            reader,
+            writer,
+        })
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PipeId(u32);
+
+struct ContainerPipe {
+    #[cfg(test)]
+    reader_id: u32,
+    reader: ChildStdout,
+    writer: ChildStdin,
+}
+
+impl Connection for ContainerPipe {
+    fn connected(&self) -> Connected {
+        #[cfg(test)]
+        return Connected::new().extra(PipeId(self.reader_id));
+        #[cfg(not(test))]
+        Connected::new()
+    }
+}
+impl AsyncRead for ContainerPipe {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for ContainerPipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
 }
 
 fn allowed_runtime_path(path_and_query: &str) -> bool {
@@ -215,134 +331,9 @@ fn allowed_runtime_path(path_and_query: &str) -> bool {
     path == "/health" || path.starts_with("/praxis/v1/")
 }
 
-fn build_curl_config(
-    method: &Method,
-    path_and_query: &str,
-    headers: &axum::http::HeaderMap,
-    body: Option<&str>,
-) -> Result<Zeroizing<String>> {
-    let mut config = Zeroizing::new(String::new());
-    config.push_str("max-time = 300\n");
-    config.push_str(&format!("request = \"{}\"\n", method.as_str()));
-    config.push_str(&format!(
-        "url = \"http://127.0.0.1:3000{}\"\n",
-        escape_curl_string(path_and_query)?
-    ));
-    for (name, value) in headers {
-        let lower = name.as_str();
-        if matches!(
-            lower,
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "proxy-connection"
-                | "transfer-encoding"
-                | "content-length"
-                | "expect"
-                | "upgrade"
-        ) {
-            continue;
-        }
-        let value_str = value.to_str().context("header value is not ASCII")?;
-        ensure!(
-            !value_str.contains(['\r', '\n', '\0']),
-            "header contains control characters"
-        );
-        config.push_str(&format!(
-            "header = \"{}: {}\"\n",
-            escape_curl_string(name.as_str())?,
-            escape_curl_string(value_str)?
-        ));
-    }
-    if let Some(body_text) = body {
-        config.push_str("header = \"Expect:\"\n");
-        config.push_str(&format!(
-            "data-raw = \"{}\"\n",
-            escape_curl_string(body_text)?
-        ));
-    }
-    Ok(config)
-}
-
-fn escape_curl_string(input: &str) -> Result<String> {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => anyhow::bail!("null byte is forbidden"),
-            other => out.push(other),
-        }
-    }
-    Ok(out)
-}
-
-async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> Result<(StatusCode, Vec<(HeaderName, HeaderValue)>)> {
-    loop {
-        let mut status_line = String::new();
-        let read = reader.read_line(&mut status_line).await?;
-        ensure!(
-            read > 0 && status_line.len() <= MAX_HEADER_LINE_BYTES,
-            "upstream status line is invalid"
-        );
-        let trimmed = status_line.trim_end_matches(['\r', '\n']);
-        let mut parts = trimmed.split_whitespace();
-        let version = parts.next().context("missing HTTP version")?;
-        ensure!(version.starts_with("HTTP/1."), "unexpected HTTP version");
-        let code: u16 = parts
-            .next()
-            .context("missing HTTP status")?
-            .parse()
-            .context("invalid HTTP status")?;
-        let status = StatusCode::from_u16(code)?;
-
-        let mut headers = Vec::new();
-        loop {
-            let mut line = String::new();
-            let read = reader.read_line(&mut line).await?;
-            ensure!(
-                read > 0 && line.len() <= MAX_HEADER_LINE_BYTES,
-                "upstream header line is invalid"
-            );
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                break;
-            }
-            ensure!(headers.len() < MAX_RESPONSE_HEADERS, "too many headers");
-            let (raw_name, raw_value) = trimmed.split_once(':').context("malformed header")?;
-            let name = HeaderName::from_bytes(raw_name.trim().as_bytes())?;
-            if matches!(
-                name.as_str(),
-                "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "transfer-encoding"
-                    | "content-length"
-                    | "upgrade"
-            ) {
-                continue;
-            }
-            let value = HeaderValue::from_str(raw_value.trim())?;
-            headers.push((name, value));
-        }
-
-        if status == StatusCode::CONTINUE {
-            continue;
-        }
-        return Ok((status, headers));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{allowed_runtime_path, build_curl_config, read_http_head};
-    use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-    use tokio::io::BufReader;
+    use super::*;
 
     #[test]
     fn allowed_runtime_path_restricts_to_praxis_v1_and_health() {
@@ -358,32 +349,42 @@ mod tests {
     }
 
     #[test]
-    fn curl_config_escapes_json_and_strips_hop_by_hop_headers() {
+    fn preserves_per_request_credentials_and_removes_framing() {
         let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("evil.example"));
-        headers.insert("content-type", HeaderValue::from_static("application/json"));
-        let config = build_curl_config(
-            &Method::POST,
-            "/praxis/v1/runtime/workspaces/command",
-            &headers,
-            Some("{\"a\":\"b\\c\"}"),
-        )
-        .unwrap();
-        assert!(
-            config.contains("url = \"http://127.0.0.1:3000/praxis/v1/runtime/workspaces/command\"")
-        );
-        assert!(!config.contains("evil.example"));
-        assert!(config.contains("data-raw = \"{\\\"a\\\":\\\"b\\\\c\\\"}\""));
+        for name in [
+            "host",
+            "connection",
+            "transfer-encoding",
+            "content-length",
+            "x-secret-key",
+        ] {
+            headers.insert(name, "test".parse().unwrap());
+        }
+        strip_connection_headers(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers["x-secret-key"], "test");
     }
 
     #[tokio::test]
-    async fn read_http_head_skips_100_continue_and_hop_headers() {
-        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{\"ok\":true}";
-        let mut reader = BufReader::new(&raw[..]);
-        let (status, headers) = read_http_head(&mut reader).await.unwrap();
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers.len(), 1);
-        assert_eq!(headers[0].0.as_str(), "content-type");
-        assert_eq!(headers[0].1.to_str().unwrap(), "application/json");
+    #[ignore = "requires a running local test Runtime"]
+    async fn repeated_health_requests_reuse_loopback_pipe() {
+        let name = std::env::var("PRAXIS_TEST_CONTAINER").unwrap();
+        let client = container_client(&name);
+        let mut first = None;
+        for _ in 0..5 {
+            let start = Instant::now();
+            let request = Request::get("/health").body(Body::empty()).unwrap();
+            let response = forward_to_container(&client, request).await.ok().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let pipe = *response.extensions().get::<PipeId>().unwrap();
+            assert_eq!(*first.get_or_insert(pipe), pipe);
+            assert!(
+                !axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            eprintln!("health {:?}", start.elapsed());
+        }
     }
 }

@@ -1,0 +1,15 @@
+# Praxis Node rootless Podman shared read-only base image store template (I01-I03)
+# Install per-member under ~/.config/containers/storage.conf with mode 0600.
+# The shared store (/var/lib/praxis-shared-images) MUST be mounted read-only
+# for member accounts and written only by the trusted image publisher.
+[storage]
+driver = "overlay"
+
+[storage.options]
+additionalimagestores = [
+  "/var/lib/praxis-shared-images"
+]
+
+[storage.options.overlay]
+force_mask = "0700"
+mountopt = "nodev,metacopy=on"

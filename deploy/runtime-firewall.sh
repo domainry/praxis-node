@@ -9,7 +9,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 if [ "$(uname -s)" != Linux ]; then
-  echo "praxis-runtime-firewall only supports Linux Docker hosts" >&2
+  echo "praxis-runtime-firewall only supports Linux hosts" >&2
   exit 1
 fi
 
@@ -112,9 +112,9 @@ sum_chain_packets() {
   }
   printf '%s\n' "$chain_rules" | awk '
     $1 == "iifname" && length($2) == 17 && $2 ~ /^"prxrt-[0-9a-f]+"$/ {
-      for (index = 1; index <= NF; index++) {
-        if ($index == "packets" && $(index + 1) ~ /^[0-9]+$/) {
-          total += $(index + 1)
+      for (idx = 1; idx <= NF; idx++) {
+        if ($idx == "packets" && $(idx + 1) ~ /^[0-9]+$/) {
+          total += $(idx + 1)
         }
       }
     }
@@ -144,6 +144,7 @@ add_counter() {
 }
 
 bridges=
+set +f
 for interface_path in /sys/class/net/prxrt-*; do
   [ -e "$interface_path" ] || continue
   bridge=${interface_path##*/}
@@ -156,6 +157,7 @@ for interface_path in /sys/class/net/prxrt-*; do
   esac
   bridges="$bridges $bridge"
 done
+set -f
 
 if "$nft_bin" list table inet praxis_runtime >/dev/null 2>&1; then
   host_input_delta=$(sum_chain_packets runtime_input)
@@ -172,7 +174,7 @@ fi
   echo 'add chain inet praxis_runtime runtime_input { type filter hook input priority -1; policy accept; }'
   echo 'add chain inet praxis_runtime runtime_forward { type filter hook forward priority -1; policy accept; }'
   for bridge in $bridges; do
-    echo "add rule inet praxis_runtime runtime_input iifname \"$bridge\" counter drop comment \"Praxis Runtime cannot reach the Docker host\""
+    echo "add rule inet praxis_runtime runtime_input iifname \"$bridge\" counter drop comment \"Praxis Runtime cannot reach the host\""
     echo "add rule inet praxis_runtime runtime_forward iifname \"$bridge\" oifname != \"$bridge\" counter drop comment \"Praxis Runtime cannot leave its dedicated bridge\""
   done
 } >> "$rules_file"

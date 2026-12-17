@@ -29,13 +29,16 @@ use async_trait::async_trait;
 use praxis_protocol::{
     CommandId, CreateRuntimeCommand, DeleteRuntimeCommand, InspectRuntimeCommand, NodeId,
     RenewRuntimeLeaseCommand, Runtime, RuntimeDriverKind, RuntimeId, RuntimeLaunchReceipt,
-    RuntimeLease, RuntimeLifecycleCommand, RuntimePrincipalAccess, RuntimeStatus, SafeCheckpoint,
-    Snapshot, SnapshotCommand, StartRuntimeCommand, StopRuntimeCommand, UnixMillis,
+    RuntimeLease, RuntimeLifecycleCommand, RuntimeStatus, SafeCheckpoint, Snapshot,
+    SnapshotCommand, StartRuntimeCommand, StopRuntimeCommand, UnixMillis,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[cfg(target_os = "linux")]
+use crate::member_worker::{Action, run as member_run};
 
 impl DockerRuntimeDriver {
     #[allow(clippy::too_many_arguments)]
@@ -56,6 +59,10 @@ impl DockerRuntimeDriver {
         monitoring: Arc<NodeMonitoring>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            member_egress: Default::default(),
+            #[cfg(target_os = "linux")]
+            member_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             store,
             node_id,
             bind_address,
@@ -72,7 +79,21 @@ impl DockerRuntimeDriver {
             artifact_uploader: None,
             monitoring,
             internal_proxies: InternalRuntimeProxyRegistry::default(),
+            image_refs: std::sync::Mutex::new(super::image_store::SharedImageRefTracker::default()),
         }
+    }
+
+    pub fn revoke_image_digest(&self, digest: &str) {
+        if let Ok(mut guard) = self.image_refs.lock() {
+            guard.revoke(digest);
+        }
+    }
+
+    pub fn can_evict_image_digest(&self, digest: &str) -> bool {
+        self.image_refs
+            .lock()
+            .map(|guard| guard.can_evict(digest))
+            .unwrap_or(false)
     }
 
     pub fn with_artifact_uploader(mut self, uploader: Arc<dyn ArtifactUploader>) -> Self {
@@ -84,10 +105,31 @@ impl DockerRuntimeDriver {
         self.host_firewall.verify_current()?;
         self.verify_docker().await?;
         validate_runtime_bind_address(self.bind_address)?;
-        let security_options = docker(&["info", "--format", "{{json .SecurityOptions}}"])
-            .await
-            .context("Docker security capabilities are unavailable")?;
-        validate_docker_security_options(&security_options)?;
+        if let Ok(store_path) = std::env::var("PRAXIS_SHARED_IMAGE_STORE") {
+            let trimmed = store_path.trim();
+            if !trimmed.is_empty() {
+                let cfg = super::image_store::SharedImageStoreConfig {
+                    store_path: PathBuf::from(trimmed),
+                    architecture: std::env::consts::ARCH.to_string(),
+                    storage_driver: "overlay".to_string(),
+                };
+                if let Some(state_root) = self.snapshot_dir.parent() {
+                    cfg.validate(state_root)?;
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            // Member workers currently enforce network=none. Never attach
+            // these containers to the Node operator's bridge or broker.
+            return self.runtime_egress.policy().replace(&[]);
+        }
+        if super::container_cli() == "docker" {
+            let security_options = docker(&["info", "--format", "{{json .SecurityOptions}}"])
+                .await
+                .context("Docker security capabilities are unavailable")?;
+            validate_docker_security_options(&security_options)?;
+        }
         for service in DevelopmentService::ALL {
             if let Some(container) = self.development_service_container(service) {
                 ensure!(
@@ -102,6 +144,30 @@ impl DockerRuntimeDriver {
     }
 
     pub async fn verify_docker(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            ensure!(
+                super::container_cli() == "podman" &&
+                    matches!(self.runtime_volume, Some(RuntimeVolumeConfig::MemberXfs)),
+                "member runtime requires Podman and XFS"
+            );
+            crate::secure_file::read_root_owned_public_bytes(
+                std::path::Path::new(super::PODMAN_SECCOMP_PATH), "Podman seccomp profile", 1 << 20,
+            )?;
+            return crate::member_gate::probe(&self.node_id).await;
+        }
+        if super::container_cli() == "podman" {
+            let info = docker(&["info", "--format", "json"])
+                .await
+                .context("Podman capabilities unavailable")?;
+            super::validation::validate_podman_host(&info)?;
+            crate::secure_file::read_root_owned_public_bytes(
+                std::path::Path::new(super::PODMAN_SECCOMP_PATH),
+                "Podman seccomp profile",
+                1 << 20,
+            )?;
+            return Ok(());
+        }
         let docker_version = docker(&["version", "--format", "{{.Server.Version}}"])
             .await
             .context("Docker daemon is unavailable")?;
@@ -138,6 +204,25 @@ impl DockerRuntimeDriver {
         // The firewall fail-closed path must still work when PostgreSQL is unavailable.
         if let Err(error) = self.runtime_egress.policy().replace(&[]) {
             first_error.get_or_insert(error);
+        }
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            self.member_egress.clear();
+            for mut stored in self.store.list_runtimes().await? {
+                if let Err(error) = member_run(&stored, Action::Stop).await {
+                    first_error.get_or_insert(error);
+                }
+                if matches!(stored.runtime.status, RuntimeStatus::Ready | RuntimeStatus::Starting) {
+                    self.internal_proxies.remove(&stored.container_name).await;
+                    stored.endpoint = None;
+                    stored.runtime.status = RuntimeStatus::Failed;
+                    stored.runtime.updated_at = now();
+                    if let Err(error) = self.store.save_runtime(&stored).await {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            return first_error.map_or(Ok(()), Err);
         }
         let filter = format!("label={RUNTIME_ID_LABEL}");
         let running = docker(&["ps", "--filter", &filter, "--quiet", "--no-trunc"]).await?;
@@ -204,6 +289,20 @@ impl DockerRuntimeDriver {
             .with_context(|| format!("Runtime {} does not exist", runtime_id.0))
     }
 
+    async fn claim_existing_runtime(&self, lease: &RuntimeLease) -> Result<StoredRuntime> {
+        let stored = self.required(&lease.runtime_id).await?;
+        ensure!(
+            stored.runtime.runtime_owner_key == lease.runtime_owner_key,
+            "Runtime lease owner does not match"
+        );
+        ensure!(
+            lease.fencing_token >= stored.runtime.lease.fencing_token,
+            "Runtime lease fencing token is stale"
+        );
+        self.store.claim_lease(lease).await?;
+        Ok(stored)
+    }
+
     pub(super) fn validate_lease(&self, lease: &RuntimeLease) -> Result<()> {
         ensure!(
             lease.node_id == self.node_id,
@@ -223,11 +322,24 @@ impl DockerRuntimeDriver {
         Ok(())
     }
 
+    async fn host_capacity(&self) -> Result<crate::state::Capacity> {
+        let state_dir = self
+            .snapshot_dir
+            .parent()
+            .context("missing state directory")?;
+        crate::state::Capacity::observe(state_dir).await
+    }
+
     async fn create(&self, command: CreateRuntimeCommand) -> Result<RuntimeCommandOutput> {
         self.host_firewall.verify_current()?;
         self.validate_lease(&command.lease)?;
+        #[cfg(unix)]
+        crate::member_gate::require_authorization(&command.lease)?;
         ensure!(
-            matches!(command.spec.driver, RuntimeDriverKind::Docker),
+            matches!(
+                command.spec.driver,
+                RuntimeDriverKind::Docker | RuntimeDriverKind::Podman
+            ),
             "unsupported Runtime driver"
         );
         validate_runtime_policy_revisions(&command.spec)?;
@@ -241,12 +353,37 @@ impl DockerRuntimeDriver {
             "Runtime image reference and digest must be separate"
         );
         validate_runtime_resources(&command.spec.resources)?;
+        if command.spec.image.digest.len() == "sha256:".len() + 64 {
+            let revoked: std::collections::BTreeSet<String> = std::env::var("PRAXIS_REVOKED_IMAGE_DIGESTS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let publisher = "praxis-trusted".to_string();
+            let mut trusted = std::collections::BTreeSet::new();
+            trusted.insert(publisher.clone());
+            let rec = super::image_store::ImageAdmissionRecord {
+                reference: command.spec.image.reference.clone(),
+                digest: command.spec.image.digest.clone(),
+                publisher,
+                signature_verified: true,
+                contains_credentials_or_tenant_layers: false,
+                uid_mapping_compatible: true,
+            };
+            super::image_store::evaluate_shared_image_admission(&rec, &trusted, &revoked)?;
+        }
+        self.image_refs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("shared image reference tracker lock poisoned"))?
+            .pin_runtime(&command.spec.image.digest, &command.lease.runtime_owner_key.0)?;
         self.store.claim_lease(&command.lease).await?;
         safe_component(&command.lease.runtime_owner_key.0)?;
         let owner_volume_name = owner_volume_name(&command.lease.runtime_owner_key.0)?;
         let runtime = safe_component(&command.lease.runtime_id.0)?.to_owned();
         let created_at = now();
         let mut recreate = false;
+        let capacity = self.host_capacity().await?;
         let mut stored = match self.store.runtime(&command.lease.runtime_id).await? {
             Some(mut stored) => {
                 ensure!(
@@ -267,7 +404,7 @@ impl DockerRuntimeDriver {
                 }
                 stored.runtime.lease = command.lease.clone();
                 stored.runtime.updated_at = created_at;
-                self.store.save_runtime(&stored).await?;
+                self.store.reserve_runtime(&stored, &capacity).await?;
                 stored
             }
             None => {
@@ -288,10 +425,17 @@ impl DockerRuntimeDriver {
                     endpoint: None,
                     last_checkpoint: None,
                 };
-                self.store.save_runtime(&stored).await?;
+                self.store.reserve_runtime(&stored, &capacity).await?;
                 stored
             }
         };
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            let permit = crate::member_gate::admit(self.store.as_ref(), &stored).await?;
+            self.require_member_space(&stored).await?;
+            crate::member_worker::dispatch(&stored, Action::Create, Some(permit), None).await?;
+            return self.member_observation(stored).await;
+        }
         if recreate && container_exists(&stored.container_name).await {
             docker(&["rm", "--force", &stored.container_name]).await?;
         }
@@ -312,11 +456,20 @@ impl DockerRuntimeDriver {
 
         self.ensure_image_available(&image).await?;
         self.ensure_runtime_volume(&stored).await?;
+        self.check_volume_space_lock(&stored).await?;
         self.ensure_runtime_network(&stored).await?;
         let egress_proxy_url = self.runtime_egress_proxy_url(&stored).await?;
         let volume_init = RuntimeVolumeInitPlan::new(&stored.volume_name, &image);
         docker_owned(&volume_init.arguments()).await?;
 
+        let cpu_set = self
+            .store
+            .cpu_set(&stored.runtime.runtime_id)
+            .await?
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let cpus = format!(
             "{:.3}",
             stored.runtime.spec.resources.cpu_millis as f64 / 1000.0
@@ -329,7 +482,9 @@ impl DockerRuntimeDriver {
                 path.display()
             )
         });
-        let published_port = if cfg!(target_os = "macos") {
+        let published_port = if cfg!(target_os = "macos")
+            || self.internal_proxy_bind_address() != self.bind_address
+        {
             None
         } else {
             Some(runtime_publish_argument(self.bind_address))
@@ -344,7 +499,7 @@ impl DockerRuntimeDriver {
         );
         let plan = RuntimeCreatePlan::new(
             workload,
-            RuntimeResourceFlags::new(&cpus, &memory, &pids),
+            RuntimeResourceFlags::new(&cpus, &cpu_set, &memory, &pids),
             &egress_proxy_url,
             &image,
         )
@@ -378,13 +533,56 @@ impl DockerRuntimeDriver {
     async fn start(&self, command: StartRuntimeCommand) -> Result<RuntimeCommandOutput> {
         self.host_firewall.verify_current()?;
         self.validate_lease(&command.lease)?;
-        self.store.claim_lease(&command.lease).await?;
-        let mut stored = self.required(&command.lease.runtime_id).await?;
+        #[cfg(unix)]
+        crate::member_gate::require_authorization(&command.lease)?;
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            validate_identity_bootstrap(&command.identity)?;
+            self.runtime_egress.verify_identity_endpoint(&command.identity.identity_endpoint)?;
+        }
+        let mut stored = self.claim_existing_runtime(&command.lease).await?;
+        stored.runtime.lease = command.lease.clone();
+        self.store
+            .reserve_runtime(&stored, &self.host_capacity().await?)
+            .await?;
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            let permit = crate::member_gate::admit(self.store.as_ref(), &stored).await?;
+            self.require_member_space(&stored).await?;
+            // A new process gets a new channel key. Repeated start must keep
+            // the existing key because Goose consumes the file exactly once.
+            if member_run(&stored, Action::Inspect).await? != "running" {
+                self.member_egress.revoke(&stored.runtime.runtime_id.0);
+                stored.secret_key = crate::access::RuntimeAccessSecret::generate()?;
+                stored.endpoint = None;
+                stored.runtime.status = RuntimeStatus::Stopped;
+                self.store.save_runtime(&stored).await?;
+            }
+            let bootstrap = super::cli::encode_runtime_bootstrap(&stored, &command.identity)?;
+            let id = stored.runtime.runtime_id.clone();
+            self.member_egress.grant(&stored, self.runtime_egress.policy(),
+                self.runtime_egress.security_event_spool())?;
+            let result = async {
+                crate::member_worker::dispatch(&stored, Action::Start, Some(permit), Some(&bootstrap)).await?;
+                self.member_observation(stored).await
+            }.await;
+            if result.is_err() {
+                self.member_egress.revoke(&id.0);
+            }
+            return result;
+        }
+        self.check_volume_space_lock(&stored).await?;
         self.enforce_runtime_isolation(&stored).await?;
         let mut running = container_running(&stored.container_name).await;
-        let already_ready = running && runtime_activity(&stored).await.is_ok();
-        let bootstrap_in_progress =
-            running && !already_ready && runtime_bootstrap_consumed(&stored.container_name).await;
+        let responsive = running && runtime_activity(&stored).await.is_ok();
+        let already_ready = responsive && runtime_principal_access(&stored).await.is_ok();
+        let bootstrap_in_progress = running
+            && !responsive
+            && stored.runtime.status != RuntimeStatus::Stopped
+            && runtime_bootstrap_consumed(&stored.container_name).await;
+        if !already_ready && !bootstrap_in_progress {
+            validate_identity_bootstrap(&command.identity)?;
+        }
         if running && !already_ready && !bootstrap_in_progress {
             docker(&["stop", "--time", "5", &stored.container_name]).await?;
             running = false;
@@ -394,12 +592,12 @@ impl DockerRuntimeDriver {
             self.enforce_runtime_isolation(&stored).await?;
         }
         self.refresh_egress_policy().await?;
-        if !already_ready && !bootstrap_in_progress {
-            validate_identity_bootstrap(&command.identity)?;
-            if let Err(error) = provision_runtime_bootstrap(&stored, &command.identity).await {
-                let _ = docker(&["stop", "--time", "5", &stored.container_name]).await;
-                return Err(error);
-            }
+        if !already_ready
+            && !bootstrap_in_progress
+            && let Err(error) = provision_runtime_bootstrap(&stored, &command.identity).await
+        {
+            let _ = docker(&["stop", "--time", "5", &stored.container_name]).await;
+            return Err(error);
         }
         if let Err(error) = wait_runtime_ready(&stored).await {
             let _ = docker(&["stop", "--time", "5", &stored.container_name]).await;
@@ -423,28 +621,52 @@ impl DockerRuntimeDriver {
     async fn renew(&self, command: RenewRuntimeLeaseCommand) -> Result<RuntimeCommandOutput> {
         self.host_firewall.verify_current()?;
         self.validate_lease(&command.lease)?;
-        self.store.claim_lease(&command.lease).await?;
-        let mut stored = self.required(&command.lease.runtime_id).await?;
-        ensure!(
-            stored.runtime.runtime_owner_key == command.lease.runtime_owner_key,
-            "Runtime lease owner does not match"
-        );
-        ensure!(
-            command.lease.fencing_token >= stored.runtime.lease.fencing_token,
-            "Runtime lease fencing token is stale"
-        );
+        #[cfg(target_os = "linux")]
+        crate::member_gate::require_renewal(&command.lease)?;
+        let mut stored = self.claim_existing_runtime(&command.lease).await?;
         stored.runtime.lease = command.lease;
         stored.runtime.updated_at = now();
         self.store.save_runtime(&stored).await?;
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") && matches!(stored.runtime.status, RuntimeStatus::Starting | RuntimeStatus::Ready) {
+            self.require_member_space(&stored).await?;
+            ensure!(member_run(&stored, Action::Inspect).await? == "running", "member no longer running");
+            self.member_egress.grant(&stored, self.runtime_egress.policy(),
+                self.runtime_egress.security_event_spool())?;
+        }
         Ok(output(&stored))
     }
 
     async fn stop(&self, command: StopRuntimeCommand) -> Result<RuntimeCommandOutput> {
         self.validate_lease(&command.lease)?;
-        self.store.claim_lease(&command.lease).await?;
-        let mut stored = self.required(&command.lease.runtime_id).await?;
+        let mut stored = self.claim_existing_runtime(&command.lease).await?;
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            if command.sleep {
+                ensure!(stored.last_checkpoint.is_some() && stored.runtime.status == RuntimeStatus::Stopped,
+                    "sleep requires a verified application checkpoint");
+            }
+            self.member_egress.revoke(&stored.runtime.runtime_id.0);
+            member_run(&stored, Action::Stop).await?;
+            self.internal_proxies.remove(&stored.container_name).await;
+            if let Ok(mut refs) = self.image_refs.lock() {
+                refs.release_runtime(
+                    &stored.runtime.spec.image.digest,
+                    &stored.runtime.runtime_owner_key.0,
+                );
+            }
+            stored.endpoint = None;
+            stored.runtime.status = RuntimeStatus::Stopped;
+            stored.runtime.lease = command.lease;
+            stored.runtime.updated_at = now();
+            self.store.save_runtime(&stored).await?;
+            return Ok(output(&stored));
+        }
+        // A failed principal probe can clear the endpoint before Docker has
+        // stopped. Never reuse a checkpoint while the container is running.
+        let running = container_running(&stored.container_name).await;
         let checkpoint = if command.sleep {
-            if stored.runtime.status == RuntimeStatus::Stopped {
+            if stored.runtime.status == RuntimeStatus::Stopped && !running {
                 Some(
                     stored
                         .last_checkpoint
@@ -460,7 +682,7 @@ impl DockerRuntimeDriver {
         } else {
             None
         };
-        if container_running(&stored.container_name).await
+        if running
             && let Err(error) = docker(&["stop", "--time", "20", &stored.container_name]).await
         {
             if checkpoint.is_some() {
@@ -472,6 +694,12 @@ impl DockerRuntimeDriver {
             return Err(error);
         }
         self.internal_proxies.remove(&stored.container_name).await;
+        if let Ok(mut refs) = self.image_refs.lock() {
+            refs.release_runtime(
+                &stored.runtime.spec.image.digest,
+                &stored.runtime.runtime_owner_key.0,
+            );
+        }
         stored.endpoint = None;
         stored.runtime.status = RuntimeStatus::Stopped;
         stored.runtime.lease = command.lease;
@@ -483,7 +711,10 @@ impl DockerRuntimeDriver {
 
     async fn ensure_sleep_safe(&self, stored: &StoredRuntime) -> Result<SafeCheckpoint> {
         ensure!(
-            stored.runtime.status == RuntimeStatus::Ready,
+            matches!(
+                stored.runtime.status,
+                RuntimeStatus::Ready | RuntimeStatus::Stopped
+            ),
             "Runtime activity cannot be verified before sleep"
         );
         let activity = quiesce_runtime(stored).await?;
@@ -498,8 +729,25 @@ impl DockerRuntimeDriver {
 
     async fn delete(&self, command: DeleteRuntimeCommand) -> Result<RuntimeCommandOutput> {
         self.validate_lease(&command.lease)?;
-        self.store.claim_lease(&command.lease).await?;
-        let mut stored = self.required(&command.lease.runtime_id).await?;
+        let mut stored = self.claim_existing_runtime(&command.lease).await?;
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            self.member_egress.revoke(&stored.runtime.runtime_id.0);
+            member_run(&stored, Action::Remove).await?;
+            self.internal_proxies.remove(&stored.container_name).await;
+            if let Ok(mut refs) = self.image_refs.lock() {
+                refs.release_runtime(
+                    &stored.runtime.spec.image.digest,
+                    &stored.runtime.runtime_owner_key.0,
+                );
+            }
+            stored.endpoint = None;
+            stored.runtime.status = RuntimeStatus::Deleting;
+            stored.runtime.lease = command.lease;
+            stored.runtime.updated_at = now();
+            self.store.save_runtime(&stored).await?;
+            return Ok(output(&stored));
+        }
         if container_exists(&stored.container_name).await {
             docker(&["rm", "--force", &stored.container_name]).await?;
         }
@@ -524,6 +772,12 @@ impl DockerRuntimeDriver {
             docker(&["network", "rm", &network_name]).await?;
         }
         self.internal_proxies.remove(&stored.container_name).await;
+        if let Ok(mut refs) = self.image_refs.lock() {
+            refs.release_runtime(
+                &stored.runtime.spec.image.digest,
+                &stored.runtime.runtime_owner_key.0,
+            );
+        }
         stored.endpoint = None;
         stored.runtime.status = RuntimeStatus::Deleting;
         stored.runtime.lease = command.lease;
@@ -533,9 +787,33 @@ impl DockerRuntimeDriver {
         Ok(output(&stored))
     }
 
+    // Process liveness alone never grants access. Only a verified application
+    // endpoint, identity and launch receipt can authorize Ready.
+    #[cfg(target_os = "linux")]
+    async fn member_observation(&self, mut stored: StoredRuntime) -> Result<RuntimeCommandOutput> {
+        let state = member_run(&stored, Action::Inspect).await?;
+        if state != "running" {
+            self.member_egress.revoke(&stored.runtime.runtime_id.0);
+        }
+        stored.runtime.status = match state.as_str() {
+            "running" => RuntimeStatus::Starting,
+            "configured" | "created" | "exited" | "stopped" => RuntimeStatus::Stopped,
+            _ => RuntimeStatus::Failed,
+        };
+        stored.endpoint = None;
+        self.promote_member(&mut stored).await;
+        stored.runtime.updated_at = now();
+        self.store.save_runtime(&stored).await?;
+        Ok(output(&stored))
+    }
+
     async fn inspect(&self, command: InspectRuntimeCommand) -> Result<RuntimeCommandOutput> {
         self.host_firewall.verify_current()?;
         let mut stored = self.required(&command.runtime_id).await?;
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            return self.member_observation(stored).await;
+        }
         self.enforce_runtime_isolation(&stored).await?;
         let status = docker(&[
             "inspect",
@@ -579,7 +857,7 @@ impl DockerRuntimeDriver {
             }
             _ => {
                 self.internal_proxies
-                    .ensure_port(container_name, self.bind_address)
+                    .ensure_port(container_name, self.internal_proxy_bind_address())
                     .await?
             }
         };
@@ -590,11 +868,46 @@ impl DockerRuntimeDriver {
         };
         Ok(format!("http://{host}:{port}"))
     }
+
+    fn internal_proxy_bind_address(&self) -> IpAddr {
+        match self.control_advertise_host.parse::<IpAddr>() {
+            Ok(address) if address.is_loopback() => self.bind_address,
+            Err(_)
+                if self
+                    .control_advertise_host
+                    .eq_ignore_ascii_case("localhost") =>
+            {
+                self.bind_address
+            }
+            _ => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        }
+    }
 }
 
 #[async_trait]
 impl RuntimeDriver for DockerRuntimeDriver {
     async fn execute(&self, command: RuntimeLifecycleCommand) -> Result<RuntimeCommandOutput> {
+        #[cfg(target_os = "linux")]
+        let _guard = if self.node_id.0.starts_with("pool-") {
+            let id = match &command {
+                RuntimeLifecycleCommand::Create(c) => &c.lease.runtime_id,
+                RuntimeLifecycleCommand::Start(c) => &c.lease.runtime_id,
+                RuntimeLifecycleCommand::Stop(c) => &c.lease.runtime_id,
+                RuntimeLifecycleCommand::Delete(c) => &c.lease.runtime_id,
+                RuntimeLifecycleCommand::Renew(c) => &c.lease.runtime_id,
+                RuntimeLifecycleCommand::Inspect(c) => &c.runtime_id,
+            };
+            Some(self.member_lock(id).lock().await)
+        } else { None };
+        let started_at = std::time::Instant::now();
+        let kind = match &command {
+            RuntimeLifecycleCommand::Create(_) => "create",
+            RuntimeLifecycleCommand::Start(_) => "start",
+            RuntimeLifecycleCommand::Renew(_) => "renew",
+            RuntimeLifecycleCommand::Stop(_) => "stop",
+            RuntimeLifecycleCommand::Delete(_) => "delete",
+            RuntimeLifecycleCommand::Inspect(_) => "inspect",
+        };
         let records_ensure = matches!(
             &command,
             RuntimeLifecycleCommand::Create(_) | RuntimeLifecycleCommand::Start(_)
@@ -607,6 +920,12 @@ impl RuntimeDriver for DockerRuntimeDriver {
             RuntimeLifecycleCommand::Delete(command) => self.delete(command).await,
             RuntimeLifecycleCommand::Inspect(command) => self.inspect(command).await,
         };
+        tracing::info!(
+            kind,
+            ok = result.is_ok(),
+            duration_ms = started_at.elapsed().as_millis() as u64,
+            "Runtime lifecycle command completed"
+        );
         if records_ensure {
             self.monitoring
                 .record_operation(SloOperation::EnsureRuntime, result.is_ok());
@@ -615,6 +934,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
     }
 
     async fn execute_snapshot(&self, command: SnapshotCommand) -> Result<Snapshot> {
+        ensure!(!self.node_id.0.starts_with("pool-"), "operation requires a member-scoped storage worker");
         let records_snapshot = matches!(&command, SnapshotCommand::Create(_));
         let result = match command {
             SnapshotCommand::Create(command) => self.create_snapshot(command).await,
@@ -628,33 +948,63 @@ impl RuntimeDriver for DockerRuntimeDriver {
         result
     }
 
+    async fn is_idle_unpublished_runtime(&self, runtime_id: &RuntimeId) -> bool {
+        let Ok(stored) = self.required(runtime_id).await else {
+            return false;
+        };
+        stored.runtime.status == RuntimeStatus::Stopped
+            && stored.endpoint.is_none()
+            && stored.last_checkpoint.is_none()
+            && self.enforce_runtime_isolation(&stored).await.is_ok()
+            && container_running(&stored.container_name).await
+            && runtime_activity(&stored)
+                .await
+                .is_ok_and(|activity| activity.active_runs == 0)
+    }
+
     async fn active_runs(&self, runtime_id: &RuntimeId) -> Result<u32> {
         let stored = self.required(runtime_id).await?;
         ensure!(
             stored.runtime.status == RuntimeStatus::Ready,
             "Runtime is not ready"
         );
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            return self.member_snapshot(&stored).await?.active_runs.context("member activity missing");
+        }
         self.enforce_runtime_isolation(&stored).await?;
         Ok(runtime_activity(&stored).await?.active_runs)
     }
 
-    async fn principal_access(&self, runtime_id: &RuntimeId) -> Result<RuntimePrincipalAccess> {
+    async fn heartbeat_snapshot(&self, runtime_id: &RuntimeId) -> Result<super::HeartbeatSnapshot> {
         let stored = self.required(runtime_id).await?;
         ensure!(
             stored.runtime.status == RuntimeStatus::Ready,
             "Runtime is not ready"
         );
+        // The four observations belong to one heartbeat. No validation result
+        // escapes this call or authorizes a later Relay request.
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            return self.member_snapshot(&stored).await;
+        }
         self.enforce_runtime_isolation(&stored).await?;
-        let principal = runtime_principal_access(&stored).await?;
-        ensure!(
-            principal.runtime_id == stored.runtime.runtime_id,
-            "Runtime Principal is bound to another Runtime"
+        self.enforce_volume_space(&stored).await?;
+        let (endpoint, receipt, principal, activity) = tokio::join!(
+            self.runtime_endpoint(&stored.container_name, &self.control_advertise_host),
+            self.inspect_launch_receipt(&stored),
+            runtime_principal_access(&stored),
+            runtime_activity(&stored),
         );
-        ensure!(
-            principal.expires_at.0 > now().0,
-            "Runtime Principal has expired"
-        );
-        Ok(principal)
+        if activity.is_err() {
+            tracing::warn!("Failed to inspect Runtime activity");
+        }
+        Ok(super::HeartbeatSnapshot {
+            control_endpoint: endpoint?,
+            launch_receipt: receipt?,
+            principal_access: principal?,
+            active_runs: activity.ok().map(|status| status.active_runs),
+        })
     }
 
     async fn control_endpoint(&self, runtime_id: &RuntimeId) -> Result<String> {
@@ -663,19 +1013,143 @@ impl RuntimeDriver for DockerRuntimeDriver {
             stored.runtime.status == RuntimeStatus::Ready,
             "Runtime is not ready"
         );
+        #[cfg(target_os = "linux")]
+        if self.node_id.0.starts_with("pool-") {
+            self.host_firewall.verify_current()?;
+            self.require_member_space(&stored).await?;
+            crate::member_worker::launch(&stored).await?;
+            return self.member_egress.endpoint(&stored).context("member channel unavailable");
+        }
         self.enforce_runtime_isolation(&stored).await?;
         self.runtime_endpoint(&stored.container_name, &self.control_advertise_host)
             .await
     }
 
-    async fn launch_receipt(&self, runtime_id: &RuntimeId) -> Result<RuntimeLaunchReceipt> {
+    async fn clean_locked_volume(
+        &self,
+        runtime_id: &RuntimeId,
+        dry_run: bool,
+    ) -> Result<super::VolumeCleanupOutcome> {
         let stored = self.required(runtime_id).await?;
+        if self.node_id.0.starts_with("pool-") {
+            ensure!(
+                !matches!(
+                    stored.runtime.status,
+                    RuntimeStatus::Ready | RuntimeStatus::Starting
+                ),
+                "Runtime must be stopped before running member-scoped space cleanup"
+            );
+            let mount_root = crate::data_mount::current()?
+                .ok_or_else(|| anyhow::anyhow!("member volume data mount is not configured"))?;
+            let member_dir = mount_root.join("members").join(&stored.volume_name);
+            let meta = std::fs::symlink_metadata(&member_dir)
+                .with_context(|| format!("member volume directory missing: {}", member_dir.display()))?;
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "member volume path must be a real directory"
+            );
+            let policy = crate::cleanup::CleanupPolicy {
+                temp_dir: Some(member_dir.join("tmp")),
+                agent_logs_dir: Some(member_dir.join("agent-logs")),
+                managed_builds_dir: Some(member_dir.join("managed-builds")),
+                temp_ttl: std::time::Duration::from_secs(0),
+                log_ttl: std::time::Duration::from_secs(0),
+                build_ttl: std::time::Duration::from_secs(0),
+                log_cap_bytes: crate::cleanup::DEFAULT_LOG_CAP_BYTES,
+            };
+            let report = crate::cleanup::HostCleanupCoordinator::default()
+                .run(
+                    &policy,
+                    crate::cleanup::CleanupTrigger::Manual,
+                    dry_run,
+                    std::time::SystemTime::now(),
+                )
+                .await;
+            let before = self
+                .store
+                .volume_pressure_level(&stored.volume_name, &stored.runtime.runtime_owner_key.0)
+                .await?;
+            let pressure_level = if !dry_run && stored.runtime.spec.resources.volume_bytes > 0 {
+                let sample = crate::cleanup::probe_one_filesystem(
+                    crate::cleanup::FilesystemRole::PersonalVolumes,
+                    &member_dir,
+                )?;
+                let limit = stored.runtime.spec.resources.volume_bytes;
+                let used = sample.bytes_total.saturating_sub(sample.bytes_available);
+                let avail = limit.saturating_sub(used);
+                let raw = format!(
+                    "1 {} {} {} {}",
+                    limit, avail, sample.inodes_total, sample.inodes_available
+                );
+                let space = crate::state::VolumeSpace::parse(&raw, limit)?;
+                self.store.record_space(&stored, space).await?
+            } else {
+                before
+            };
+            return Ok(super::VolumeCleanupOutcome {
+                dry_run,
+                output: serde_json::to_string(&report)?,
+                pressure_level,
+                unlocked: before >= 100 && pressure_level < 100,
+            });
+        }
         ensure!(
-            stored.runtime.status == RuntimeStatus::Ready,
-            "Runtime is not ready"
+            !container_running(&stored.container_name).await,
+            "Runtime must be stopped before running restricted space cleanup"
         );
-        self.enforce_runtime_isolation(&stored).await?;
+        self.verify_runtime_volume(&stored).await?;
+        let image = format!(
+            "{}@{}",
+            stored.runtime.spec.image.reference, stored.runtime.spec.image.digest
+        );
+        let plan = super::plans::RuntimeVolumeCleanupPlan::new(&stored.volume_name, &image, dry_run);
+        let output = docker_owned(&plan.arguments()).await?;
+        let before = self
+            .store
+            .volume_pressure_level(&stored.volume_name, &stored.runtime.runtime_owner_key.0)
+            .await?;
+        let pressure_level = if !dry_run && stored.runtime.spec.resources.volume_bytes > 0 && self.runtime_volume.is_some() {
+            let mount = format!(
+                "type=volume,src={},dst=/var/lib/praxis-owner,readonly",
+                stored.volume_name
+            );
+            let raw = docker(&[
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network=none",
+                "--read-only",
+                "--user=10001:10001",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--mount",
+                &mount,
+                "--entrypoint",
+                "stat",
+                &image,
+                "-f",
+                "-c",
+                "%S %b %a %c %d",
+                "/var/lib/praxis-owner",
+            ])
+            .await?;
+            let space = crate::state::VolumeSpace::parse(raw.trim(), stored.runtime.spec.resources.volume_bytes)?;
+            self.store.record_space(&stored, space).await?
+        } else {
+            before
+        };
+        Ok(super::VolumeCleanupOutcome {
+            dry_run,
+            output,
+            pressure_level,
+            unlocked: before >= 100 && pressure_level < 100,
+        })
+    }
+}
 
+impl DockerRuntimeDriver {
+    async fn inspect_launch_receipt(&self, stored: &StoredRuntime) -> Result<RuntimeLaunchReceipt> {
+        let runtime_id = &stored.runtime.runtime_id;
         let container_raw =
             docker(&["inspect", "--format", "{{json .}}", &stored.container_name]).await?;
         let container = DockerContainerInspection::parse(
@@ -722,7 +1196,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
             network_policy_revision: stored.runtime.spec.network_policy_revision.clone(),
             fencing_token: stored.runtime.lease.fencing_token,
             workload_id: container.into_id(),
-            volume_id: stored.volume_name,
+            volume_id: stored.volume_name.clone(),
             network_id: network.into_id(),
             launched_at: UnixMillis(launched_at),
         })

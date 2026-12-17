@@ -77,20 +77,25 @@ pub struct EgressPolicyStore {
 }
 
 impl EgressPolicyStore {
-    pub fn open(data_dir: &Path, destinations: &[String]) -> Result<Self> {
+    pub(crate) fn validate_destinations(destinations: &[String]) -> Result<BTreeSet<String>> {
         ensure!(
             !destinations.is_empty() && destinations.len() <= MAX_DESTINATIONS,
             "Runtime egress destination count is invalid"
         );
-        let directory = data_dir.join("egress");
-        secure_file::prepare_private_directory(&directory, "Runtime egress directory")?;
-        let directory = directory.canonicalize()?;
         let mut unique = BTreeSet::new();
         for destination in destinations {
             let host = canonical_hostname(destination)
                 .context("Runtime egress destination hostname is invalid")?;
             ensure!(unique.insert(host), "duplicate Runtime egress destination");
         }
+        Ok(unique)
+    }
+
+    pub fn open(data_dir: &Path, destinations: &[String]) -> Result<Self> {
+        let unique = Self::validate_destinations(destinations)?;
+        let directory = data_dir.join("egress");
+        secure_file::prepare_private_directory(&directory, "Runtime egress directory")?;
+        let directory = directory.canonicalize()?;
         let store = Self {
             path: directory.join("policy.json"),
             destinations: unique
@@ -261,7 +266,7 @@ pub(super) struct PolicySet {
     runtimes: Vec<RuntimePolicy>,
 }
 
-struct RuntimePolicy {
+pub(super) struct RuntimePolicy {
     runtime_id: String,
     source_ips: BTreeSet<IpAddr>,
     issued_at_unix_millis: i64,
@@ -395,6 +400,48 @@ impl PolicySet {
                 Rejection::forbidden(EgressDenialReason::RuntimeIdentityUnknown)
                     .with_destination(destination.0, destination.1)
             })?;
+        policy.authorize(request, now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn runtime_count(&self) -> usize {
+        self.runtimes.len()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl EgressPolicyStore {
+    pub(super) fn member_policy(&self, runtime_id: &str, expires: i64) -> Result<RuntimePolicy> {
+        let now = now_unix_millis();
+        ensure!(
+            valid_identifier(runtime_id) && expires > now,
+            "invalid member lease"
+        );
+        Ok(RuntimePolicy {
+            runtime_id: runtime_id.to_owned(),
+            source_ips: BTreeSet::new(),
+            issued_at_unix_millis: now,
+            expires_at_unix_millis: expires,
+            max_tunnel_seconds: MANAGED_TUNNEL_SECONDS,
+            max_tunnel_bytes: MANAGED_TUNNEL_BYTES,
+            max_concurrent_tunnels: MANAGED_RUNTIME_TUNNELS,
+            destinations: self
+                .destinations
+                .iter()
+                .map(|d| (d.host.clone(), d.port))
+                .collect(),
+        })
+    }
+}
+
+impl RuntimePolicy {
+    pub(super) fn authorize(
+        &self,
+        request: ConnectRequest,
+        now: i64,
+    ) -> std::result::Result<AuthorizedConnect, Rejection> {
+        let policy = self;
+        let destination = (&request.host, request.port);
         if now < policy.issued_at_unix_millis {
             return Err(
                 Rejection::forbidden(EgressDenialReason::CapabilityNotYetValid)
@@ -433,10 +480,5 @@ impl PolicySet {
             max_concurrent_tunnels: policy.max_concurrent_tunnels,
             buffered_tunnel_bytes: request.buffered_tunnel_bytes,
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn runtime_count(&self) -> usize {
-        self.runtimes.len()
     }
 }

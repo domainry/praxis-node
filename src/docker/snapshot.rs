@@ -147,7 +147,12 @@ impl DockerRuntimeDriver {
             stored.runtime.spec.image.reference, stored.runtime.spec.image.digest
         );
         let plan = RuntimeSnapshotArchivePlan::new(&stored.volume_name, &image);
-        let mut child = Command::new("docker")
+        let cli = super::container_cli();
+        let mut cmd = Command::new(cli);
+        if cli == "podman" {
+            cmd.arg("--runtime=crun");
+        }
+        let mut child = cmd
             .args(plan.arguments())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

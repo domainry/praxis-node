@@ -1,5 +1,5 @@
 use super::network::{canonical_hostname, denied_destination_ip};
-use super::policy::{ConnectRequest, PolicyFileAccess, PolicySet, Rejection};
+use super::policy::{AuthorizedConnect, ConnectRequest, PolicyFileAccess, PolicySet, Rejection};
 use super::{
     CONNECT_HEAD_TIMEOUT, DNS_TIMEOUT, MAX_CONNECT_HEAD_BYTES, MAX_RESOLVED_ADDRESSES,
     OUTBOUND_CONNECT_TIMEOUT, RESPONSE_ESTABLISHED, RESPONSE_UNAVAILABLE, now_unix_millis,
@@ -176,6 +176,14 @@ async fn serve_connection(
     let policies = PolicySet::load(policy_file, policy_access)
         .map_err(|_| Rejection::unavailable(EgressDenialReason::PolicyUnavailable))?;
     let authorized = policies.authorize(request, peer.ip(), now)?;
+    tunnel(inbound, authorized, runtime_connections).await
+}
+
+pub(super) async fn tunnel(
+    inbound: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    authorized: AuthorizedConnect,
+    runtime_connections: &RuntimeConnectionLimits,
+) -> std::result::Result<(), Rejection> {
     let _runtime_permit = runtime_connections
         .acquire(authorized.runtime_id(), authorized.max_concurrent_tunnels())
         .map_err(|rejection| {
@@ -229,8 +237,8 @@ async fn serve_connection(
     Ok(())
 }
 
-async fn read_connect_request(
-    stream: &mut TcpStream,
+pub(super) async fn read_connect_request(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> std::result::Result<ConnectRequest, Rejection> {
     let mut bytes = Vec::with_capacity(2048);
     let header_end = tokio::time::timeout(CONNECT_HEAD_TIMEOUT, async {
@@ -356,12 +364,12 @@ fn parse_authority(authority: &str) -> std::result::Result<(String, u16), Reject
 }
 
 async fn copy_tunnel(
-    inbound: &mut TcpStream,
+    inbound: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     outbound: &mut TcpStream,
     byte_budget: u64,
 ) -> std::result::Result<(), TunnelError> {
     let remaining = Arc::new(AtomicU64::new(byte_budget));
-    let (inbound_reader, inbound_writer) = inbound.split();
+    let (inbound_reader, inbound_writer) = tokio::io::split(inbound);
     let (outbound_reader, outbound_writer) = outbound.split();
     tokio::try_join!(
         copy_direction(inbound_reader, outbound_writer, remaining.clone()),

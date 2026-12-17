@@ -72,6 +72,10 @@ pub fn issue_activity(secret_key: &RuntimeAccessSecret, now: UnixMillis) -> Resu
     )
 }
 
+pub(crate) fn member_token(secret: &RuntimeAccessSecret, control: bool, expires: UnixMillis) -> Result<String> {
+    issue_token(secret, if control { CONTROL_TOKEN_CONTEXT } else { TOKEN_CONTEXT }, expires)
+}
+
 fn issue_token(
     secret_key: &RuntimeAccessSecret,
     context: &str,

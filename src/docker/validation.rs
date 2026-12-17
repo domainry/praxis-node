@@ -11,7 +11,7 @@ use super::{
     NETWORK_INTER_CONTAINER_OPTION, RUNTIME_ADMISSION_TRUST_BUNDLE_PATH, RUNTIME_DNS_OPTION,
     RUNTIME_DNS_SEARCH, RUNTIME_DNS_SERVER, RUNTIME_HOME_PATH, RUNTIME_ID_LABEL,
     RUNTIME_NETWORK_POLICY_REVISION, RUNTIME_OWNER_LABEL, RUNTIME_PORT, RUNTIME_PRIVATE_STATE_PATH,
-    RUNTIME_SECCOMP_PROFILE, RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_STATE_PATH,
+    RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_STATE_PATH,
     RUNTIME_UID_GID, RUNTIME_WORKSPACES_PATH,
 };
 use anyhow::{Context, Result, ensure};
@@ -216,13 +216,19 @@ pub(super) fn validate_egress_broker_container(
         inspected.mounts().len() == 2
             && inspected.mounts().iter().any(|mount| {
                 mount.kind() == "bind"
-                    && mount.source() == policy_directory.to_string_lossy()
+                    && bind_mount_source_matches(
+                        mount.source(),
+                        &policy_directory.to_string_lossy(),
+                    )
                     && mount.destination() == "/run/praxis-egress"
                     && !mount.is_read_write()
             })
             && inspected.mounts().iter().any(|mount| {
                 mount.kind() == "bind"
-                    && mount.source() == security_directory.to_string_lossy()
+                    && bind_mount_source_matches(
+                        mount.source(),
+                        &security_directory.to_string_lossy(),
+                    )
                     && mount.destination() == EGRESS_SECURITY_CONTAINER_DIRECTORY
                     && mount.is_read_write()
             }),
@@ -278,6 +284,26 @@ pub(super) fn validate_runtime_network(
     raw: &str,
     expected: &RuntimeNetworkExpectation<'_>,
 ) -> Result<()> {
+    let inspected = validate_runtime_network_topology(raw, expected)?;
+    ensure!(
+        expected
+            .development_identity_container()
+            .is_none_or(|identity| inspected.has_container(identity))
+            && expected
+                .development_gateway_container()
+                .is_none_or(|gateway| inspected.has_container(gateway))
+            && expected
+                .development_git_broker_container()
+                .is_none_or(|broker| inspected.has_container(broker)),
+        "Runtime network is missing a configured development service"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_runtime_network_topology(
+    raw: &str,
+    expected: &RuntimeNetworkExpectation<'_>,
+) -> Result<DockerNetworkInspection> {
     let inspected = DockerNetworkInspection::parse(raw, "Runtime network inspection is invalid")?;
     ensure!(
         inspected.name() == expected.name(),
@@ -341,19 +367,10 @@ pub(super) fn validate_runtime_network(
                     || expected.development_identity_container() == Some(name)
                     || expected.development_gateway_container() == Some(name)
                     || expected.development_git_broker_container() == Some(name)
-            })
-            && expected
-                .development_identity_container()
-                .is_none_or(|identity| inspected.has_container(identity))
-            && expected
-                .development_gateway_container()
-                .is_none_or(|gateway| inspected.has_container(gateway))
-            && expected
-                .development_git_broker_container()
-                .is_none_or(|broker| inspected.has_container(broker)),
+            }),
         "Runtime network contains an unexpected container"
     );
-    Ok(())
+    Ok(inspected)
 }
 
 pub(super) fn validate_runtime_container_networks(raw: &str, expected_name: &str) -> Result<()> {
@@ -369,7 +386,7 @@ pub(super) fn validate_runtime_container_networks(raw: &str, expected_name: &str
 pub(super) fn validate_runtime_container_security(
     raw: &str,
     expected: &RuntimeContainerExpectation<'_>,
-) -> Result<()> {
+) -> Result<DockerContainerInspection> {
     let inspected =
         DockerContainerInspection::parse(raw, "Runtime container inspection is invalid")?;
     let workload = expected.workload();
@@ -531,6 +548,15 @@ pub(super) fn validate_runtime_container_security(
     let memory = i64::try_from(expected.resources().memory_bytes)
         .context("Runtime memory limit exceeds Docker range")?;
     let pids = i64::from(expected.resources().pids_limit);
+    let actual = crate::state::parse_cpus(&host.cpu_set)?;
+    ensure!(
+        actual.len() * 1000 == expected.resources().cpu_millis as usize
+            && actual
+                .into_iter()
+                .map(i64::from)
+                .eq(expected.cpu_set.iter().copied()),
+        "Runtime CPU affinity drift"
+    );
     let nano_cpus = i64::from(expected.resources().cpu_millis)
         .checked_mul(1_000_000)
         .context("Runtime CPU limit exceeds Docker range")?;
@@ -556,7 +582,7 @@ pub(super) fn validate_runtime_container_security(
         expected.bind_address(),
     )?;
     validate_runtime_mounts(inspected.mounts(), expected)?;
-    Ok(())
+    Ok(inspected)
 }
 
 pub(super) fn validate_runtime_resources(resources: &RuntimeResources) -> Result<()> {
@@ -588,15 +614,17 @@ pub(super) fn validate_runtime_policy_revisions(spec: &RuntimeSpec) -> Result<()
 }
 
 fn has_expected_security_options(security_options: &[String]) -> bool {
-    security_options
-        .iter()
-        .any(|option| option == "no-new-privileges:true" || option == "no-new-privileges=true")
-        && security_options
-            .iter()
-            .any(|option| option == RUNTIME_SECCOMP_PROFILE)
-        && !security_options
-            .iter()
-            .any(|option| option.contains("unconfined"))
+    let seccomp = super::seccomp_option();
+    let podman = super::container_cli() == "podman";
+    security_options.iter().any(|option| {
+        if podman {
+            option == "no-new-privileges"
+        } else {
+            option == "no-new-privileges:true" || option == "no-new-privileges=true"
+        }
+    }) && security_options.iter().any(|option| option == &seccomp)
+        && security_options.iter().all(|o| !o.contains("unconfined")
+            && (!o.starts_with("seccomp") || o == &seccomp))
 }
 
 fn has_no_forbidden_host_attachments(host: &DockerContainerHostConfig) -> bool {
@@ -843,7 +871,6 @@ fn bind_mount_source_matches(observed: &str, expected: &str) -> bool {
     if observed == expected {
         return true;
     }
-    #[cfg(target_os = "macos")]
     if let Some(stripped) = observed.strip_prefix("/host_mnt") {
         if stripped == expected {
             return true;
@@ -898,6 +925,32 @@ fn validate_runtime_mount_specs(
                     && !mount.has_volume_options()
             }),
             "Runtime Admission Trust Bundle mount specification changed"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn validate_podman_host(raw: &str) -> Result<()> {
+    let info: serde_json::Value = serde_json::from_str(raw)?;
+    let host = &info["host"];
+    let security = &host["security"];
+    ensure!(
+        security["rootless"] == true && security["seccompEnabled"] == true
+            && security["seccompProfilePath"] == super::PODMAN_SECCOMP_PATH,
+        "Rootless Podman with seccomp is required"
+    );
+    ensure!(
+        host["ociRuntime"]["name"] == "crun" && host["cgroupVersion"] == "v2"
+            && host["cgroupManager"] == "systemd",
+        "Podman requires crun and systemd cgroup v2"
+    );
+    let controllers = host["cgroupControllers"]
+        .as_array()
+        .context("Podman did not report delegated controllers")?;
+    for controller in ["cpu", "memory", "cpuset", "pids"] {
+        ensure!(
+            controllers.iter().any(|name| name == controller),
+            "missing delegated controller {controller}"
         );
     }
     Ok(())

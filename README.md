@@ -2,7 +2,19 @@
 
 `praxis-node` 是 Coding Runtime 的节点执行器。一个 Node 可以管理多个用户 Runtime，但每个 Runtime 都必须绑定自己的 Tenant/User/Runtime 身份和资源边界；Node 不是 Secret Broker、Model Gateway 或企业权限决策者。
 
-Node 使用独立 PostgreSQL 数据库和仅属于当前节点的角色，保存 Node Identity、Runtime/Fencing、命令幂等、Snapshot 索引和脱敏出口审计。中央 Control 仍是租户级调度事实的权威。Node 只从 `--database-dsn-file` 读取私有 DSN，生产强制 TLS 主机校验。Runtime HMAC 根密钥按节点加密后写入数据库，解密密钥单独保存在 Node 私有目录。
+Node 在私有数据目录中使用 node.sqlite3，保存 Node Identity、Runtime/Fencing、命令幂等、Snapshot 索引和脱敏出口审计。中央 Control 仍是租户级调度事实的权威。SQLite 使用 WAL 和同步提交，禁止将节点目录挂入用户环境。Runtime HMAC 根密钥按节点加密后写入数据库，解密密钥单独保存在 Node 私有目录。
+
+## Linux 资源池的离线镜像
+
+只发布经管理员批准、可向本机所有账号公开全部历史层的单平台 OCI 镜像。管理员应先核对发布者签名和目标架构，从可信发布记录取得清单摘要。工具核验摘要，尚未自动核验发布者签名。暂存目录及父目录必须由 root 持有，组和其他用户不可写。不要使用成员目录或公共临时目录。
+
+在解压的 Linux Node 发布包内运行以下命令，传入 OCI 布局根目录、与 Control 完全相同的镜像引用和批准的清单摘要。
+
+```sh
+sudo /usr/bin/python3 -I ./publish-public-image.py /var/lib/praxis-staging/runtime "$REFERENCE" "$MANIFEST_DIGEST"
+```
+
+工具将清单、配置和各层复制到 `/var/lib/praxis-public-images/<摘要十六进制值>`，校验通过后原子发布。首次创建时成员 worker 通过本地 OCI 路径导入，按配置 ID 创建容器。公共源和每个成员的解包副本均占用宿主磁盘。删除公共源会阻止后续创建和启动，运行中的实例仍须单独停机。资源池当前仅允许监控接入，镜像就绪不代表工作台会话就绪。
 
 ## 当前安全边界
 
@@ -36,14 +48,14 @@ Node 的 Runtime 生命周期、Fencing、Volume、Network 和 Snapshot 使用�
 
 root helper 每 15 秒重新枚举实际 Runtime Bridge、先读取上一张受控 Table 的 Input/Forward Drop Counter，再事务式替换整张 Table，并原子写入 60 秒有效的 root-owned Attestation。累计 Counter 单独保存在 root-owned、`0600`、单硬链接状态文件中；Attestation v2 同时发布“访问宿主机被拒绝”和“离开专属 Bridge 被拒绝”的单调累计包数。生产 Node 启动、创建网络、启动/检查 Runtime 和读取 Runtime Endpoint 前都会验证 Attestation；证明过期或新 Bridge 尚未被保护时 fail closed。Node 只把 Counter 增量写成节点级聚合安全事件，不记录包头、地址或内容；Counter 回退不会覆盖已有 Cursor，会产生固定低敏持久化错误。后台监视器会持续重试停止所有仍在运行的 Runtime，并清空 Egress Policy，不会把一次 Docker Stop 失败误当作已隔离。
 
-原生 Linux 包先安装宿主防火墙，再安装用户态 Node：
+原生 Linux 包先安装宿主防火墙，再安装用户态 Node。通过企业控制台接入新主机时，可使用「主机接入」下载的脚本。脚本通过 `PRAXIS_NODE_ID` 传入已登记的主机标识，每台主机使用本机 SQLite 数据库。手动安装示例如下。
 
 ```bash
 sudo ./install-host-firewall.sh
 ./install.sh https://control.example.com ./control-enrollment-key \
   ./control-command-trust-bundle.json ./runtime-admission-trust-bundle.json \
   registry.example/praxis-node@sha256:<digest> \
-  api.openai.com,github.com ./node-postgres.dsn
+  api.openai.com,github.com
 ```
 
 Helm 的 Remote Docker 模式使用独立 `praxis-runtime-firewall` DaemonSet 承担同一职责；Node Pod 本身不使用 Host Network，也不取得 `NET_ADMIN`。Kubernetes Runtime Driver 模式不会部署这两个 Docker Host 组件。
@@ -69,7 +81,7 @@ Broker 只接受 HTTP/1.1 `CONNECT` 到精确批准的公共 DNS Host `:443`。N
 
 授权同时匹配 Source IP、目的 Host、端口和有效时间；任何 `Proxy-Authorization` 都拒绝，避免调用方把凭据塞进代理 URL。DNS 解析后使用固定 IP 建连；任一结果落入 Loopback、私网、Link-local、CGNAT、Metadata、文档/基准/保留网段、IPv6 ULA/Site-local/NAT64/Teredo/6to4 或 Multicast 时整次请求拒绝。策略过期或 Node 停止刷新会 fail closed；已建立隧道也会在策略剩余 TTL、隧道时长或字节上限中最早的边界关闭。
 
-Docker 出口代理只向私有 `egress-security/` 目录投递脱敏事件。Node 校验事件、补写节点摘要、幂等写入 PostgreSQL，再删除已落库文件。节点防火墙计数游标与对应审计事件在同一事务更新。数据库凭据、Node 签名密钥和 Enrollment Key 都只对 Node 可读。Kubernetes 出口代理的拒绝原因由集群日志采集，不访问 Node 数据库。
+Docker 出口代理只向私有 `egress-security/` 目录投递脱敏事件。Node 校验事件、补写节点摘要、幂等写入 SQLite，再删除已落库文件。节点防火墙计数游标与对应审计事件在同一事务更新。节点数据库、Node 签名密钥和 Enrollment Key 都只对 Node 可读。Kubernetes 出口代理的拒绝原因由集群日志采集，不访问 Node 数据库。
 
 ## 运行职责
 
@@ -139,7 +151,59 @@ macOS/Windows 可以打包本地开发二进制，但制品不包含生产安装
 ./install.sh https://control.example.com ./control-enrollment-key \
   ./control-command-trust-bundle.json ./runtime-admission-trust-bundle.json \
   registry.example/praxis-node@sha256:<digest> \
-  api.openai.com,github.com ./node-postgres.dsn
+  api.openai.com,github.com
 ```
 
 Linux/macOS 默认数据目录为 `~/.praxis-node`，Windows 为 `%LOCALAPPDATA%\Praxis\Node`。
+
+### 成员容器启动凭据与消息验签
+
+从已核验的发布目录运行控制台生成的安装脚本。命令验签文件仅供宿主机使用。用标准输入单独传入 Guard 发布的消息验签公钥包，禁止使用签名私钥或测试夹具。
+
+```sh
+sudo ./install-member-gate.sh "$(id -un)" "$PRAXIS_NODE_ID" "$PRAXIS_VOLUME_DATA_DIR" ./control-command-trust-bundle.json < ./runtime-admission-trust-bundle.json
+```
+
+安装时检查公钥包标识、字段、编码、长度、摘要及重复项。成员容器仅以只读方式挂载公开文件到 /run/praxis/admission-trust-bundle.json。轮换公钥时，先停止实例，更新宿主机与 Node 的公钥包，再启动实例。启动检查发现挂载内容过期会停止容器。Goose 负责最终解析公钥并验签。
+
+成员进程只在新启动时通过标准输入交付一次性凭据。容器内的 Runtime 应读取并删除 /tmp/praxis-runtime-bootstrap，随后按约定创建回执。没有回执时停止容器。回执不能作为登录成功的依据。
+
+### 资源池成员的写入限制
+
+`/workspaces`、`/home/praxis`、`/var/lib/praxis` 共用本人的 XFS 项目配额。成员进程检查三个目录的项目编号、项目继承标志、块与文件数上限。挂载使用非递归绑定。启动后交付凭据前及后续检查时，成员进程核对容器进程的挂载表和绑定源。根目录、准入公钥和通信目录只读。实际挂载检查失败时尝试停止该容器。
+
+`/tmp` 上限 256 MiB，`/run` 上限 16 MiB，`/var/tmp`、`/dev/shm` 和 `/run/praxis-runtime/state` 各 64 MiB。临时盘按实际使用占用成员内存，仍受总内存限制。这些上限不会额外增加套餐内存。可执行 `python3 -I tests/member-mounts.py -v` 检查挂载规则。真实 XFS 写入检查由一次性测试机的 `TestLinuxApprovedMember` 触发。
+
+双用户压测仅在一次性 Linux 测试机运行。脚本会替换测试信任公钥、安装防火墙并触发组内 OOM，不能在有实际用户的节点执行。沿用单用户 member-gate 环境，另需逻辑 CPU 4、第二个测试成员 approved-owner 和对应的 64 MiB XFS 项目配额。将 dual-members.py、member-pressure.py 和 bootstrap-consumer.sh 放在 gate-test 同一目录后执行以下命令。
+
+```sh
+PRAXIS_DISPOSABLE_VM=yes PRAXIS_DUAL_MEMBER=yes bash member-gate.sh /srv/praxis-parent "$HOME/praxis-check-alpine.tar"
+```
+
+两份测试租约分别使用逻辑 CPU 3 和 4。脚本检查成员间的文件权限，并发施加 CPU 负载，再依次触发内存组 OOM。第一人的个人盘写满后，检查另一人的读写、两份预留以及第一人的锁定和恢复事件。内存峰值为所属用户组的累计值，OOM 次数取本次增量。
+
+Node 每 2 秒发起一次个人盘和活动成员限额检查。Node 从本地账号、受保护的数据目录和 SQLite 预留确定成员与 CPU 集合，直接读取宿主机用户组的 cgroup v2 控制文件，无需读取仅 root 可见的绑定文件。限额校验失败时撤销代理并请求停机，确认停止后才写入状态。限额异常和恢复按租约代次写入 SQLite，通过签名接口 `/v1/nodes/member-limit` 上报，未收到对应回执时重试。同一代次停止后保留告警，再次运行且巡检通过才报告恢复。确认同一成员有更高代次后，旧的限额事件保留为未送达历史，不再加入重试队列。磁盘告警独立处理。双用户测试最后会临时降低第二人的 CPU 额度，检查自动停机，并恢复及回读原额度。
+
+在同一台一次性测试机上，可在 TestLinuxApprovedMember 的运行环境中设置 `PRAXIS_LIMIT_DRIFT=yes`，沿用上方 dual-members.py 和两个专用账号。此模式测试 Control 签发创建与启动、CPU 降额、Node 自动停机、告警回执丢失重发。随后通过原分配再次启动，检查三处持久目录的随机标记、连接密钥轮换、定时巡检恢复上报和后续独立满盘停机。需同时更新测试机的 approved-member.sh、bootstrap-consumer.sh、Node 和 Control 测试程序。取消该变量后测试原有的磁盘写满流程。
+
+### 资源池成员的 HTTPS 出口
+
+成员容器保持 `--network=none`。Goose 在容器回环地址 127.0.0.1 的 32100 端口接收 HTTPS CONNECT，通过只读挂载的个人目录连接 proxy.sock。Node 在宿主机按内核报告的 UID 和已批准租约校验请求，只允许配置列表内的域名和 443 端口。宿主机要能解析目标域名。身份服务域名单独配置，自动加入列表。模型网关和 Git Broker 的外部域名需显式加入附加列表。连接建立后不解密 TLS，域名白名单只约束 CONNECT 目标，不能验证隧道内的应用请求。
+
+对于 `pool-` 开头的节点，Linux 安装脚本第 5 个参数填 Identity 域名，第 6 个参数填逗号分隔的其他 HTTPS 域名，无附加域名时传空字符串。资源池使用 Node 内置代理，不需要代理镜像。安装前可执行以下检查，无须提权。
+
+```sh
+./bin/praxis-node check-member-egress identity.example.com gateway.example.com,git.example.com
+```
+
+请将示例域名替换为本次部署的服务。Control 的 `PRAXIS_CONTROL_RUNTIME_IDENTITY_PUBLIC_ORIGIN` 应设为对应的 HTTPS 源，例如 `https://identity.example.com`。Node 启动成员容器前核对域名、443 端口和固定路径 `/praxis/public/runtime-principals/exchange`。附加列表中的其他服务不能作为凭据兑换目标。预检只验证参数，无法确认 DNS、TLS 或服务可达性。仅有内网地址的部署仍受出口地址限制。
+
+可在专用测试机运行联网检查。使用与 Node 一致的 Rust 和 musl 编译配置，保留同级 praxis-code 源码目录，执行 `bash tests/build-member-egress.sh aarch64-unknown-linux-musl`。把 target 下对应架构 debug 目录中的 member-egress 放入 Linux 测试脚本目录。设置 `PRAXIS_GATE_EGRESS=yes` 运行 TestLinuxPoolPressure，会向 example.com 发送不含身份凭据的 HTTPS HEAD 请求。单独运行忽略测试 `egress::member::tests::peer_identity_and_lease_cutoff` 验证身份不匹配和租约到期。测试仅在一次性 Ubuntu 环境中进行，探针仅在测试工作区临时执行，完成后移除。
+
+### 资源池的会话入口
+
+Goose 完成身份兑换并在容器内监听 127.0.0.1 后，通过同一只读目录下的 ingress.sock 向 Node 建立反向连接。Node 逐条核对成员 UID 和随机挑战的 HMAC，再把本机回环客户端的请求交给该连接。新进程启动时轮换密钥。重复启动正在运行的容器时沿用当前密钥。停止、删除、磁盘锁定和租约失效会同时切断两个方向的通道。
+
+Node 需要从运行中的 Podman 实例读取容器 ID、启动时间和网络命名空间。network=none 没有网桥，启动回执中的网络标识采用本次宿主机启动 ID 与网络命名空间标识的 SHA-256 摘要。Node 还会读取带活动令牌的身份、活动和监控接口。回环端口仅供 Node 本机使用，远程客户端仍需要 Relay。临时控制面和模拟身份通过测试后，生产节点仍维持监控模式。
+
+使用上节生成的探针并设置 `PRAXIS_GATE_EGRESS=session` 运行 TestLinuxPoolPressure，可在不依赖外网的情况下验证反向连接、错误证明、活动令牌、监控读取及断开处理。该测试使用真实 Goose 传输模块和测试 HTTP 响应，未接入身份签发服务。

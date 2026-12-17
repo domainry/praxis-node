@@ -50,8 +50,9 @@ Copy-Item -LiteralPath $ControlEnrollmentKeyFile -Destination $ControlEnrollment
 Copy-Item -LiteralPath $ControlCommandTrustBundleFile -Destination $ControlCommandTrustBundleDestination -Force
 Copy-Item -LiteralPath $RuntimeAdmissionTrustBundleFile -Destination $RuntimeAdmissionTrustBundleDestination -Force
 
+$NodeIdArg = if ($env:PRAXIS_NODE_ID) { "--node-id `"$($env:PRAXIS_NODE_ID)`" " } else { "" }
 $EgressArguments = ($RuntimeEgressDestination | ForEach-Object { "--runtime-egress-destination `"$_`"" }) -join ' '
-$Arguments = "--data-dir `"$DataDir`" --control-url `"$ControlUrl`" --control-enrollment-key-file `"$ControlEnrollmentKeyDestination`" --control-command-trust-bundle-file `"$ControlCommandTrustBundleDestination`" --runtime-admission-trust-bundle-file `"$RuntimeAdmissionTrustBundleDestination`" --runtime-egress-broker-image `"$RuntimeEgressBrokerImage`" $EgressArguments"
+$Arguments = "${NodeIdArg}--data-dir `"$DataDir`" --control-url `"$ControlUrl`" --control-enrollment-key-file `"$ControlEnrollmentKeyDestination`" --control-command-trust-bundle-file `"$ControlCommandTrustBundleDestination`" --runtime-admission-trust-bundle-file `"$RuntimeAdmissionTrustBundleDestination`" --runtime-egress-broker-image `"$RuntimeEgressBrokerImage`" $EgressArguments"
 $Action = New-ScheduledTaskAction -Execute $Destination -Argument $Arguments
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Principal = New-ScheduledTaskPrincipal -UserId $CurrentSid -LogonType Interactive -RunLevel Limited

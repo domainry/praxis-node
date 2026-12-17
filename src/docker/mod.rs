@@ -1,6 +1,11 @@
+#[cfg(target_os = "linux")]
+mod member_session;
+#[cfg(target_os = "linux")]
+mod member_space;
 mod cli;
 mod config;
 mod driver;
+pub mod image_store;
 mod inspect;
 mod isolation;
 mod plans;
@@ -10,6 +15,7 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cli::{container_cli, runtime_metrics};
 pub use config::{RuntimeEgressConfig, RuntimeVolumeConfig};
 
 use crate::artifact_upload::ArtifactUploader;
@@ -31,6 +37,15 @@ const RUNTIME_UID_GID: &str = "10001:10001";
 const RUNTIME_PORT: &str = "3000/tcp";
 const RUNTIME_ADMISSION_TRUST_BUNDLE_PATH: &str = "/run/praxis/admission-trust-bundle.json";
 const RUNTIME_SECCOMP_PROFILE: &str = "seccomp=builtin";
+const PODMAN_SECCOMP_PATH: &str = "/usr/share/containers/seccomp.json";
+
+fn seccomp_option() -> String {
+    if container_cli() == "podman" {
+        format!("seccomp={PODMAN_SECCOMP_PATH}")
+    } else {
+        RUNTIME_SECCOMP_PROFILE.to_string()
+    }
+}
 const RUNTIME_SECURITY_PROFILE_REVISION: &str = "runtime-security-v1";
 const RUNTIME_NETWORK_POLICY_REVISION: &str = "runtime-network-v1";
 const RUNTIME_TMPFS: &str = "/tmp:rw,noexec,nosuid,nodev,size=256m";
@@ -72,17 +87,44 @@ pub struct RuntimeCommandOutput {
     pub endpoint: Option<String>,
 }
 
+pub struct HeartbeatSnapshot {
+    pub control_endpoint: String,
+    pub launch_receipt: RuntimeLaunchReceipt,
+    pub principal_access: RuntimePrincipalAccess,
+    pub active_runs: Option<u32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeCleanupOutcome {
+    pub dry_run: bool,
+    pub output: String,
+    pub pressure_level: i64,
+    pub unlocked: bool,
+}
+
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
     async fn execute(&self, command: RuntimeLifecycleCommand) -> Result<RuntimeCommandOutput>;
     async fn execute_snapshot(&self, command: SnapshotCommand) -> Result<Snapshot>;
+    async fn is_idle_unpublished_runtime(&self, runtime_id: &RuntimeId) -> bool;
     async fn active_runs(&self, runtime_id: &RuntimeId) -> Result<u32>;
-    async fn principal_access(&self, runtime_id: &RuntimeId) -> Result<RuntimePrincipalAccess>;
+    async fn heartbeat_snapshot(&self, runtime_id: &RuntimeId) -> Result<HeartbeatSnapshot>;
     async fn control_endpoint(&self, runtime_id: &RuntimeId) -> Result<String>;
-    async fn launch_receipt(&self, runtime_id: &RuntimeId) -> Result<RuntimeLaunchReceipt>;
+    async fn clean_locked_volume(
+        &self,
+        _runtime_id: &RuntimeId,
+        _dry_run: bool,
+    ) -> Result<VolumeCleanupOutcome> {
+        anyhow::bail!("volume space cleanup is unsupported by this driver")
+    }
 }
 
 pub struct DockerRuntimeDriver {
+    #[cfg(target_os = "linux")]
+    member_egress: crate::egress::member::Brokers,
+    #[cfg(target_os = "linux")]
+    member_locks: [tokio::sync::Mutex<()>; 128],
     store: Arc<dyn NodeStateRepository>,
     node_id: NodeId,
     bind_address: IpAddr,
@@ -99,6 +141,7 @@ pub struct DockerRuntimeDriver {
     artifact_uploader: Option<Arc<dyn ArtifactUploader>>,
     monitoring: Arc<NodeMonitoring>,
     internal_proxies: InternalRuntimeProxyRegistry,
+    image_refs: std::sync::Mutex<image_store::SharedImageRefTracker>,
 }
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
@@ -242,19 +242,18 @@ impl BrokerEventSpool {
 }
 
 pub struct EgressSecurityJournal {
-    pool: PgPool,
+    pool: SqlitePool,
     node_identity_digest: String,
 }
 
 impl EgressSecurityJournal {
-    pub async fn open(pool: PgPool, node_identity_digest: String) -> Result<Self> {
+    pub async fn open(pool: SqlitePool, node_identity_digest: String) -> Result<Self> {
         ensure!(
             valid_digest(&node_identity_digest),
             "Node identity digest is invalid"
         );
-        let mut transaction = pool.begin().await.map_err(journal_error)?;
-        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(5256567635532213252)")
-            .execute(&mut *transaction)
+        let mut transaction = pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(journal_error)?;
         sqlx::raw_sql(
@@ -384,18 +383,16 @@ impl EgressSecurityJournal {
         Ok(())
     }
 
-    async fn begin_write(&self) -> Result<Transaction<'_, Postgres>> {
-        let mut transaction = self.pool.begin().await.map_err(journal_error)?;
-        sqlx::query("LOCK TABLE egress_security_events IN SHARE ROW EXCLUSIVE MODE")
-            .execute(&mut *transaction)
+    async fn begin_write(&self) -> Result<Transaction<'_, Sqlite>> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(journal_error)?;
-        Ok(transaction)
+            .map_err(journal_error)
     }
 
     async fn record_firewall_counter(
         &self,
-        transaction: &mut Transaction<'_, Postgres>,
+        transaction: &mut Transaction<'_, Sqlite>,
         kind: &str,
         observed_total: u64,
         reason: EgressDenialReason,
@@ -403,7 +400,7 @@ impl EgressSecurityJournal {
         let observed_total =
             i64::try_from(observed_total).context("Host firewall counter overflow")?;
         let previous: Option<i64> = sqlx::query_scalar(
-            "SELECT observed_total FROM egress_security_cursors WHERE cursor_kind = $1",
+            "SELECT observed_total FROM egress_security_cursors WHERE cursor_kind = ?1",
         )
         .bind(kind)
         .fetch_optional(&mut **transaction)
@@ -415,7 +412,7 @@ impl EgressSecurityJournal {
             return Ok(());
         }
         sqlx::query(
-            "INSERT INTO egress_security_cursors (cursor_kind, observed_total) VALUES ($1, $2)
+            "INSERT INTO egress_security_cursors (cursor_kind, observed_total) VALUES (?1, ?2)
              ON CONFLICT (cursor_kind) DO UPDATE SET observed_total = excluded.observed_total",
         )
         .bind(kind)
@@ -433,7 +430,7 @@ impl EgressSecurityJournal {
 
     async fn insert(
         &self,
-        transaction: &mut Transaction<'_, Postgres>,
+        transaction: &mut Transaction<'_, Sqlite>,
         id: &str,
         event: &EgressSecurityEvent,
     ) -> Result<()> {
@@ -443,7 +440,7 @@ impl EgressSecurityJournal {
             "INSERT INTO egress_security_events (
                 event_id, observed_at_unix_millis, node_identity_digest, event_type, outcome,
                 reason, denied_attempt_count, runtime_identity_digest, destination_digest
-             ) VALUES ($1, $2, $3, $4, 'denied', $5, $6, $7, $8)
+             ) VALUES (?1, ?2, ?3, ?4, 'denied', ?5, ?6, ?7, ?8)
              ON CONFLICT (event_id) DO NOTHING",
         )
         .bind(id)
@@ -460,11 +457,11 @@ impl EgressSecurityJournal {
         Ok(())
     }
 
-    async fn prune(&self, transaction: &mut Transaction<'_, Postgres>) -> Result<()> {
+    async fn prune(&self, transaction: &mut Transaction<'_, Sqlite>) -> Result<()> {
         sqlx::query(
             "DELETE FROM egress_security_events WHERE event_id IN (
                 SELECT event_id FROM egress_security_events
-                ORDER BY observed_at_unix_millis DESC, event_id DESC OFFSET $1
+                ORDER BY observed_at_unix_millis DESC, event_id DESC LIMIT -1 OFFSET ?1
              )",
         )
         .bind(MAX_SECURITY_EVENTS)
@@ -476,7 +473,7 @@ impl EgressSecurityJournal {
 }
 
 fn journal_error(_: sqlx::Error) -> anyhow::Error {
-    anyhow::anyhow!("Node egress PostgreSQL operation failed")
+    anyhow::anyhow!("Node egress SQLite operation failed")
 }
 
 fn digest(domain: &[u8], value: &str) -> String {
@@ -521,9 +518,7 @@ mod tests {
 
     #[tokio::test]
     async fn journal_persists_only_node_runtime_and_destination_digests() {
-        let Some(pool) = crate::database::test_pool().await else {
-            return;
-        };
+        let pool = crate::database::test_pool().await;
         let directory =
             std::env::temp_dir().join(format!("praxis-node-egress-{}", uuid::Uuid::now_v7()));
         let spool = BrokerEventSpool::open(directory.clone()).unwrap();
@@ -552,14 +547,12 @@ mod tests {
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
         std::fs::remove_dir_all(directory).unwrap();
         drop(journal);
-        crate::database::close_test_pool(pool).await;
+        pool.close().await;
     }
 
     #[tokio::test]
     async fn firewall_totals_create_only_monotonic_aggregate_denial_events() {
-        let Some(pool) = crate::database::test_pool().await else {
-            return;
-        };
+        let pool = crate::database::test_pool().await;
         let journal =
             EgressSecurityJournal::open(pool.clone(), digest(NODE_IDENTITY_DOMAIN, "node-a"))
                 .await
@@ -585,6 +578,6 @@ mod tests {
         assert_eq!(total("host_access_denied"), 7);
         assert_eq!(total("cross_bridge_access_denied"), 6);
         drop(journal);
-        crate::database::close_test_pool(pool).await;
+        pool.close().await;
     }
 }

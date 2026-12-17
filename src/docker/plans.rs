@@ -6,7 +6,7 @@ use super::{
     RUNTIME_ADMISSION_TRUST_BUNDLE_PATH, RUNTIME_CORE_ULIMIT, RUNTIME_DNS_OPTION,
     RUNTIME_DNS_SEARCH, RUNTIME_DNS_SERVER, RUNTIME_HOME_PATH, RUNTIME_ID_LABEL,
     RUNTIME_NOFILE_ULIMIT, RUNTIME_OWNER_LABEL, RUNTIME_PRIVATE_STATE_PATH,
-    RUNTIME_PRIVATE_STATE_TMPFS, RUNTIME_SECCOMP_PROFILE, RUNTIME_STATE_PATH, RUNTIME_TMPFS,
+    RUNTIME_PRIVATE_STATE_TMPFS, RUNTIME_STATE_PATH, RUNTIME_TMPFS,
     RUNTIME_UID_GID, RUNTIME_WORKSPACES_PATH, VOLUME_DISK_BYTES_LABEL, VOLUME_OWNER_LABEL,
     VOLUME_QUOTA_LABEL,
 };
@@ -63,13 +63,19 @@ impl<'a> RuntimeWorkload<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeResourceFlags<'a> {
     cpus: &'a str,
+    cpu_set: &'a str,
     memory: &'a str,
     pids: &'a str,
 }
 
 impl<'a> RuntimeResourceFlags<'a> {
-    pub(super) fn new(cpus: &'a str, memory: &'a str, pids: &'a str) -> Self {
-        Self { cpus, memory, pids }
+    pub(super) fn new(cpus: &'a str, cpu_set: &'a str, memory: &'a str, pids: &'a str) -> Self {
+        Self {
+            cpus,
+            cpu_set,
+            memory,
+            pids,
+        }
     }
 }
 
@@ -143,6 +149,8 @@ impl<'a> RuntimeCreatePlan<'a> {
             RUNTIME_WORKSPACES_PATH.to_string(),
             "--cpus".to_string(),
             self.resources.cpus.to_string(),
+            "--cpuset-cpus".to_string(),
+            self.resources.cpu_set.to_string(),
             "--memory".to_string(),
             self.resources.memory.to_string(),
             "--memory-swap".to_string(),
@@ -154,7 +162,7 @@ impl<'a> RuntimeCreatePlan<'a> {
             "--security-opt".to_string(),
             "no-new-privileges=true".to_string(),
             "--security-opt".to_string(),
-            RUNTIME_SECCOMP_PROFILE.to_string(),
+            super::seccomp_option(),
             "--ipc".to_string(),
             "private".to_string(),
             "--cgroupns".to_string(),
@@ -342,7 +350,7 @@ impl<'a> EgressBrokerCreatePlan<'a> {
             "--security-opt".to_string(),
             "no-new-privileges=true".to_string(),
             "--security-opt".to_string(),
-            RUNTIME_SECCOMP_PROFILE.to_string(),
+            super::seccomp_option(),
             "--read-only".to_string(),
             "--tmpfs".to_string(),
             "/tmp:rw,noexec,nosuid,nodev,size=16m".to_string(),
@@ -357,11 +365,9 @@ impl<'a> EgressBrokerCreatePlan<'a> {
             "--restart".to_string(),
             "no".to_string(),
             "--log-driver".to_string(),
-            "local".to_string(),
+            if super::container_cli() == "podman" { "k8s-file" } else { "local" }.to_string(),
             "--log-opt".to_string(),
             "max-size=10m".to_string(),
-            "--log-opt".to_string(),
-            "max-file=3".to_string(),
             "--mount".to_string(),
             format!(
                 "type=bind,src={},dst=/run/praxis-egress,readonly",
@@ -454,10 +460,14 @@ impl<'a> RuntimeVolumeInitPlan<'a> {
             "ALL".to_string(),
             "--cap-add".to_string(),
             "CHOWN".to_string(),
+            "--cap-add".to_string(),
+            "DAC_OVERRIDE".to_string(),
+            "--cap-add".to_string(),
+            "FOWNER".to_string(),
             "--security-opt".to_string(),
             "no-new-privileges=true".to_string(),
             "--security-opt".to_string(),
-            RUNTIME_SECCOMP_PROFILE.to_string(),
+            super::seccomp_option(),
             "--read-only".to_string(),
             "--pids-limit".to_string(),
             "32".to_string(),
@@ -501,7 +511,7 @@ impl<'a> RuntimeSnapshotArchivePlan<'a> {
             "--security-opt".to_string(),
             "no-new-privileges=true".to_string(),
             "--security-opt".to_string(),
-            RUNTIME_SECCOMP_PROFILE.to_string(),
+            super::seccomp_option(),
             "--read-only".to_string(),
             "--pids-limit".to_string(),
             "32".to_string(),
@@ -515,15 +525,83 @@ impl<'a> RuntimeSnapshotArchivePlan<'a> {
             "/bin/tar".to_string(),
             "--mount".to_string(),
             format!(
-                "type=volume,src={},dst={RUNTIME_WORKSPACES_PATH},readonly,volume-subpath=workspaces",
+                "type=volume,src={},dst={OWNER_VOLUME_MOUNT},readonly",
                 self.volume_name
             ),
             self.image.to_string(),
             "-C".to_string(),
-            RUNTIME_WORKSPACES_PATH.to_string(),
+            OWNER_VOLUME_MOUNT.to_string(),
+            "--exclude=runtime".to_string(),
+            "--exclude=home/.codex".to_string(),
+            "--exclude=home/.cache".to_string(),
+            "--exclude=home/.aws".to_string(),
+            "--exclude=home/.ssh".to_string(),
+            "--exclude=home/.netrc".to_string(),
+            "--exclude=*.token".to_string(),
             "-cf".to_string(),
             "-".to_string(),
-            ".".to_string(),
+            "workspaces".to_string(),
+            "home".to_string(),
+        ]
+    }
+}
+
+/// Restricted cleanup helper plan for space-locked personal volumes (Q04).
+/// Runs non-root, read-only rootfs, no network, dropped capabilities, and only
+/// targets fixed allowlisted cache/temp subdirectories without starting a shell.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct RuntimeVolumeCleanupPlan<'a> {
+    volume_name: &'a str,
+    image: &'a str,
+    dry_run: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'a> RuntimeVolumeCleanupPlan<'a> {
+    pub(super) fn new(volume_name: &'a str, image: &'a str, dry_run: bool) -> Self {
+        Self {
+            volume_name,
+            image,
+            dry_run,
+        }
+    }
+
+    pub(super) fn arguments(&self) -> Vec<String> {
+        let script = if self.dry_run {
+            "set -eu; for p in /owner/home/.cache /owner/home/tmp /owner/workspaces/*/.pytest_cache /owner/workspaces/*/.ruff_cache /owner/workspaces/*/.turbo /owner/workspaces/*/coverage; do [ -e \"$p\" ] && [ ! -L \"$p\" ] && du -sk \"$p\" || true; done"
+        } else {
+            "set -eu; for p in /owner/home/.cache /owner/home/tmp /owner/workspaces/*/.pytest_cache /owner/workspaces/*/.ruff_cache /owner/workspaces/*/.turbo /owner/workspaces/*/coverage; do [ -e \"$p\" ] && [ ! -L \"$p\" ] && rm -rf -- \"$p\" || true; done"
+        };
+        vec![
+            "run".to_string(),
+            "--rm".to_string(),
+            "--pull=never".to_string(),
+            "--network".to_string(),
+            "none".to_string(),
+            "--user".to_string(),
+            RUNTIME_UID_GID.to_string(),
+            "--cap-drop".to_string(),
+            "ALL".to_string(),
+            "--security-opt".to_string(),
+            "no-new-privileges=true".to_string(),
+            "--security-opt".to_string(),
+            super::seccomp_option(),
+            "--read-only".to_string(),
+            "--pids-limit".to_string(),
+            "32".to_string(),
+            "--memory".to_string(),
+            "64m".to_string(),
+            "--memory-swap".to_string(),
+            "64m".to_string(),
+            "--cpus".to_string(),
+            "0.250".to_string(),
+            "--mount".to_string(),
+            format!("type=volume,src={},dst={OWNER_VOLUME_MOUNT}", self.volume_name),
+            "--entrypoint".to_string(),
+            "/bin/sh".to_string(),
+            self.image.to_string(),
+            "-c".to_string(),
+            script.to_string(),
         ]
     }
 }

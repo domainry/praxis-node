@@ -2,6 +2,8 @@ mod access;
 mod api;
 mod artifact_upload;
 mod capabilities;
+mod cleanup;
+mod data_mount;
 mod control;
 mod control_commands;
 mod database;
@@ -12,6 +14,10 @@ mod host_firewall;
 mod host_power;
 mod identity;
 mod monitoring;
+#[cfg(unix)]
+mod member_gate;
+#[cfg(target_os="linux")]
+mod member_worker;
 mod network_policy;
 mod relay;
 mod runtime_gateway;
@@ -37,8 +43,6 @@ struct Args {
     command: Option<Command>,
     #[arg(long, default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
-    #[arg(long)]
-    database_dsn_file: Option<PathBuf>,
     #[arg(long)]
     node_id: Option<String>,
     #[arg(long)]
@@ -89,12 +93,31 @@ struct Args {
     runtime_volume_options: Vec<String>,
     #[arg(long)]
     runtime_egress_broker_image: Option<String>,
+    #[arg(long)]
+    runtime_identity_host: Option<String>,
     #[arg(long = "runtime-egress-destination")]
     runtime_egress_destinations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
 enum Command {
+    /// Prepare the local identity and print only its signing public key.
+    NodePublicKey,
+    /// Validate pool installation inputs without writing state or starting services.
+    CheckMemberEgress {
+        identity_host: String,
+        additional_hosts: String,
+    },
+    #[cfg(target_os = "linux")]
+    AdmitMember,
+    #[cfg(target_os = "linux")]
+    VerifyMember {
+        owner_digest: String,
+        cpus: String,
+        memory_bytes: u64,
+        volume_bytes: u64,
+        pids_limit: u32,
+    },
     Egress(egress::EgressArgs),
     Gateway(runtime_gateway::RuntimeGatewayArgs),
 }
@@ -158,6 +181,26 @@ fn default_data_dir() -> PathBuf {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     let args = Args::parse();
+    #[cfg(target_os = "linux")]
+    if matches!(args.command,Some(Command::AdmitMember)){return member_gate::serve();}
+    #[cfg(target_os="linux")]
+    if let Some(Command::VerifyMember { owner_digest, cpus, memory_bytes, volume_bytes, pids_limit }) = &args.command {
+        let expected = praxis_protocol::RuntimeResources {
+            cpu_millis: (state::parse_cpus(cpus)?.len() as u32) * 1000,
+            memory_bytes: *memory_bytes,
+            volume_bytes: *volume_bytes,
+            pids_limit: *pids_limit,
+        };
+        return state::member_audit::verify(owner_digest, &expected, cpus);
+    }
+    if let Some(Command::CheckMemberEgress { identity_host, additional_hosts }) = &args.command {
+        return docker::RuntimeEgressConfig::check_member_egress(identity_host, additional_hosts);
+    }
+    if matches!(args.command, Some(Command::NodePublicKey)) {
+        secure_file::prepare_private_directory(&args.data_dir, "Node state")?;
+        println!("{}", identity::NodeSigningIdentity::load(&args.data_dir)?.public_key());
+        return Ok(());
+    }
     if let Some(Command::Egress(egress)) = args.command.clone() {
         return egress::run(egress).await;
     }
@@ -238,19 +281,24 @@ async fn main() -> Result<()> {
         runtime_volume_quota_option,
         runtime_volume_options,
     )?;
-    let database_dsn_file = args
-        .database_dsn_file
-        .as_deref()
-        .context("--database-dsn-file is required")?;
-    let database = database::open(database_dsn_file, args.development).await?;
+    let database = database::open(&args.data_dir).await?;
     let store: Arc<dyn state::NodeStateRepository> =
-        Arc::new(state::PostgresNodeStateRepository::open(&args.data_dir, database.clone()).await?);
+        Arc::new(state::SqliteNodeStateRepository::open(&args.data_dir, database.clone()).await?);
     let node_id = store.resolve_node_id(args.node_id).await?;
+    let runtime_volume = if node_id.0.starts_with("pool-") {
+        ensure!(cfg!(target_os="linux") && docker::container_cli()=="podman"
+            && runtime_volume.is_none() && data_mount::member_xfs().is_ok(),
+            "pool requires Linux, rootless Podman and a dedicated XFS project-quota mount without engine volume options");
+        Some(docker::RuntimeVolumeConfig::MemberXfs)
+    } else {
+        data_mount::current()?;
+        runtime_volume
+    };
     let runtime_egress = docker::RuntimeEgressConfig::from_args(
         &args.data_dir,
         &node_id,
-        args.runtime_egress_broker_image
-            .context("--runtime-egress-broker-image is required")?,
+        args.runtime_egress_broker_image,
+        args.runtime_identity_host,
         args.runtime_egress_destinations,
     )?;
     let egress_spool_directory = runtime_egress.security_event_spool().to_path_buf();
@@ -302,6 +350,10 @@ async fn main() -> Result<()> {
         Instant::now(),
     );
     driver.reconcile().await?;
+    #[cfg(target_os = "linux")]
+    if matches!(runtime_volume, Some(docker::RuntimeVolumeConfig::MemberXfs)) {
+        tokio::spawn(driver.clone().watch_member_volumes());
+    }
     let firewall_driver = driver.clone();
     let health_monitoring = monitoring.clone();
     tokio::spawn(async move {
@@ -366,6 +418,75 @@ async fn main() -> Result<()> {
                     }
                     failed = true;
                 }
+            }
+        }
+    });
+    let cleanup_data_dir = args.data_dir.clone();
+    let cleanup_store = store.clone();
+    tokio::spawn(async move {
+        let coordinator = cleanup::HostCleanupCoordinator::default();
+        let policy = cleanup::CleanupPolicy::for_node_data_dir(&cleanup_data_dir);
+        let mut watermarks = cleanup::CapacityWatermarkState::default();
+        let mut last_scheduled = Instant::now();
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let now_instant = Instant::now();
+            let mut targets = vec![
+                (cleanup::FilesystemRole::System, Path::new("/")),
+                (cleanup::FilesystemRole::NodeState, cleanup_data_dir.as_path()),
+            ];
+            let mount = data_mount::current();
+            match &mount {
+                Ok(Some(root)) => targets.push((cleanup::FilesystemRole::PersonalVolumes, root.as_path())),
+                Err(err) => tracing::error!(%err, "Personal storage unavailable"),
+                _ => {}
+            }
+            let samples = cleanup::probe_filesystems(&targets);
+            let decision = watermarks.evaluate(&samples, now_instant);
+            let trigger = if decision.trigger_pressure_cleanup {
+                Some((cleanup::CleanupTrigger::Pressure, "host.cleanup.pressure"))
+            } else if now_instant.saturating_duration_since(last_scheduled)
+                >= cleanup::DEFAULT_SCHEDULE_INTERVAL
+            {
+                last_scheduled = now_instant;
+                Some((cleanup::CleanupTrigger::Scheduled, "host.cleanup.scheduled"))
+            } else {
+                None
+            };
+            if let Some((trigger_kind, op_kind)) = trigger {
+                let report = coordinator
+                    .run(&policy, trigger_kind, false, std::time::SystemTime::now())
+                    .await;
+                let outcome = if report.failed == 0 {
+                    state::OperationOutcome::Succeeded
+                } else {
+                    state::OperationOutcome::Failed
+                };
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let _ = cleanup_store
+                    .record_operation(&state::NodeOperationRecord {
+                        operation_id: format!("op_{}", uuid::Uuid::now_v7().simple()),
+                        command_id: None,
+                        runtime_id: None,
+                        runtime_owner_key: None,
+                        operation_kind: op_kind.to_string(),
+                        outcome,
+                        recorded_at: praxis_protocol::UnixMillis(now_ms),
+                    })
+                    .await;
+                tracing::info!(
+                    trigger = %report.trigger,
+                    policy_version = %report.policy_version,
+                    freed_bytes = report.freed_bytes,
+                    skipped = report.skipped,
+                    failed = report.failed,
+                    "Host cleanup finished"
+                );
             }
         }
     });

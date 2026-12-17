@@ -1,0 +1,12 @@
+{
+  "contract_version": "praxis-llm-guard-admission-trust-bundle-v1",
+  "issuer": "praxis-llm-guard",
+  "audience": "praxis-code-runtime",
+  "keys": [
+    {
+      "algorithm": "Ed25519",
+      "key_id": "21fe31dfa154a261626bf854046fd227",
+      "public_key": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    }
+  ]
+}

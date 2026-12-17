@@ -8,8 +8,14 @@ RUN TARGET="$(rustc -vV | sed -n 's/^host: //p')" \
     && install -D -m 0755 "target/${TARGET}/release/praxis-node" /out/praxis-node
 
 FROM cgr.dev/chainguard/wolfi-base@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
-RUN apk add --no-cache ca-certificates-bundle curl docker-cli nftables
+RUN apk add --no-cache ca-certificates-bundle curl docker-cli nftables \
+    && install -d -m 0700 /var/lib/praxis-node
+RUN addgroup -g 10001 praxis \
+    && adduser -D -u 10001 -G praxis -h /home/praxis -s /sbin/nologin praxis \
+    && chown 10001:10001 /var/lib/praxis-node \
+    && chmod 0700 /var/lib/praxis-node
 COPY --from=builder /out/praxis-node /usr/local/bin/praxis-node
 COPY --chmod=0755 deploy/runtime-firewall.sh /usr/local/libexec/praxis-runtime-firewall
+USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/praxis-node"]
 

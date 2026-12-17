@@ -118,9 +118,19 @@ impl NodeSigningIdentity {
                     .any(|byte| byte.is_ascii_whitespace()),
             "Connection Ticket is invalid"
         );
+        let parsed_target =
+            url::Url::parse(target_uri).context("Connection proof target is invalid")?;
+        let target_scheme_ok = match parsed_target.scheme() {
+            "https" => parsed_target.host_str().is_some(),
+            "http" => matches!(
+                parsed_target.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1")
+            ),
+            _ => false,
+        };
         ensure!(
             matches!(method, "GET" | "POST")
-                && target_uri.starts_with("https://")
+                && target_scheme_ok
                 && !target_uri.contains('?')
                 && !target_uri.contains('#')
                 && issued_at_seconds > 0,
@@ -138,7 +148,8 @@ impl NodeSigningIdentity {
             "htm": method,
             "htu": target_uri,
             "iat": issued_at_seconds,
-            "jti": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&token_id[..]),
+            // Relay requires an alphanumeric first byte. Base64url can start with '-' or '_'.
+            "jti": format!("node-{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&token_id[..])),
             "ath": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(connection_ticket.as_bytes()))
         });
         let encoded_header =
@@ -186,6 +197,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(header["typ"], "dpop+jwt");
+        let nonce = payload["jti"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("node-")
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(nonce)
+                .unwrap()
+                .len(),
+            18
+        );
         assert_eq!(payload["htm"], "GET");
         assert_eq!(payload["htu"], target);
         assert_eq!(

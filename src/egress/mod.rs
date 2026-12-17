@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+mod ingress;
+#[cfg(target_os = "linux")]
+pub mod member;
 mod network;
 mod policy;
 mod proxy;
