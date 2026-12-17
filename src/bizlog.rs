@@ -143,8 +143,8 @@ mod tests {
             "node.runtime.command_failed",
             None,
             &[
-                ("error_code", json!("容器启动失败")),
-                ("stage", json!("start 异常")),
+                ("error_code", json!("\u{4e2d}\u{6587}\u{9519}\u{8bef}")),
+                ("stage", json!("start \u{5931}\u{8d25}")),
             ],
         );
         assert!(line.is_ascii(), "log line must be pure ASCII: {line}");
