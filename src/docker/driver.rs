@@ -903,13 +903,21 @@ impl RuntimeDriver for DockerRuntimeDriver {
         } else { None };
         let started_at = std::time::Instant::now();
         let start_ns = crate::otlp_trace::now_unix_nanos_public();
-        let (command_id, runtime_id, command_tp) = match &command {
-            RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
-            RuntimeLifecycleCommand::Start(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
-            RuntimeLifecycleCommand::Stop(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
-            RuntimeLifecycleCommand::Delete(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
-            RuntimeLifecycleCommand::Renew(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone()),
-            RuntimeLifecycleCommand::Inspect(c) => (c.command_id.0.clone(), c.runtime_id.0.clone(), c.traceparent.clone()),
+        let extract_tenant = |owner_key: &str| -> Option<String> {
+            let trimmed = owner_key.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.split(':').next().unwrap_or(trimmed).to_string())
+            }
+        };
+        let (command_id, runtime_id, command_tp, tenant_id) = match &command {
+            RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone(), extract_tenant(&c.lease.runtime_owner_key.0)),
+            RuntimeLifecycleCommand::Start(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone(), extract_tenant(&c.lease.runtime_owner_key.0)),
+            RuntimeLifecycleCommand::Stop(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone(), extract_tenant(&c.lease.runtime_owner_key.0)),
+            RuntimeLifecycleCommand::Delete(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone(), extract_tenant(&c.lease.runtime_owner_key.0)),
+            RuntimeLifecycleCommand::Renew(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone(), extract_tenant(&c.lease.runtime_owner_key.0)),
+            RuntimeLifecycleCommand::Inspect(c) => (c.command_id.0.clone(), c.runtime_id.0.clone(), c.traceparent.clone(), None),
         };
         let parsed_tp = command_tp
             .as_deref()
@@ -953,19 +961,24 @@ impl RuntimeDriver for DockerRuntimeDriver {
             None => exec_fut.await,
         };
         let end_ns = crate::otlp_trace::now_unix_nanos_public();
-        if let Some(tid) = trace_id.as_deref() {
+        let emitted_span_id = if let Some(tid) = trace_id.as_deref() {
             if state_changing || result.is_err() {
                 crate::otlp_trace::emit_command_span(
                     tid,
                     parent_span_id.as_deref(),
+                    tenant_id.as_deref(),
                     &format!("node.runtime.{kind}"),
                     &format!("/node/runtime/{kind}"),
                     start_ns,
                     end_ns,
                     result.is_ok(),
-                );
+                )
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         match &result {
             Ok(_) if state_changing => {
@@ -975,6 +988,8 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "node.runtime.command_completed",
                     trace_id.as_deref(),
                     &[
+                        ("span_id", serde_json::json!(emitted_span_id.as_deref().unwrap_or(""))),
+                        ("tenant_id", serde_json::json!(tenant_id.as_deref().unwrap_or(""))),
                         ("node_id", serde_json::json!(self.node_id.0)),
                         ("command_id", serde_json::json!(command_id)),
                         ("runtime_id", serde_json::json!(runtime_id)),
@@ -990,6 +1005,8 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "node.runtime.command_failed",
                     trace_id.as_deref(),
                     &[
+                        ("span_id", serde_json::json!(emitted_span_id.as_deref().unwrap_or(""))),
+                        ("tenant_id", serde_json::json!(tenant_id.as_deref().unwrap_or(""))),
                         ("node_id", serde_json::json!(self.node_id.0)),
                         ("command_id", serde_json::json!(command_id)),
                         ("runtime_id", serde_json::json!(runtime_id)),
@@ -1054,19 +1071,24 @@ impl RuntimeDriver for DockerRuntimeDriver {
             None => exec_fut.await,
         };
         let end_ns = crate::otlp_trace::now_unix_nanos_public();
-        if let Some(tid) = trace_id.as_deref() {
+        let emitted_span_id = if let Some(tid) = trace_id.as_deref() {
             if state_changing || result.is_err() {
                 crate::otlp_trace::emit_command_span(
                     tid,
                     parent_span_id.as_deref(),
+                    None,
                     &format!("node.snapshot.{action}"),
                     &format!("/node/snapshot/{action}"),
                     start_ns,
                     end_ns,
                     result.is_ok(),
-                );
+                )
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         match &result {
             Ok(_) if state_changing => {
@@ -1076,6 +1098,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "node.snapshot.completed",
                     trace_id.as_deref(),
                     &[
+                        ("span_id", serde_json::json!(emitted_span_id.as_deref().unwrap_or(""))),
                         ("node_id", serde_json::json!(self.node_id.0)),
                         ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),
@@ -1090,6 +1113,7 @@ impl RuntimeDriver for DockerRuntimeDriver {
                     "node.snapshot.failed",
                     trace_id.as_deref(),
                     &[
+                        ("span_id", serde_json::json!(emitted_span_id.as_deref().unwrap_or(""))),
                         ("node_id", serde_json::json!(self.node_id.0)),
                         ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),

@@ -19,38 +19,65 @@ use std::{
 };
 
 static GLOBAL_COMMAND_TRACER: OnceLock<OtlpTracer> = OnceLock::new();
+static DROPPED_SPANS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn now_unix_nanos_public() -> u128 {
     now_unix_nanos()
 }
 
+#[allow(dead_code)]
+pub(crate) fn dropped_span_count() -> u64 {
+    DROPPED_SPANS.load(Ordering::Relaxed)
+}
+
 pub(crate) fn emit_command_span(
     trace_id: &str,
     parent_span_id: Option<&str>,
+    tenant_id: Option<&str>,
     name: &str,
     path: &str,
     start_ns: u128,
     end_ns: u128,
     ok: bool,
-) {
+) -> Option<String> {
     if trace_id.len() != 32 {
-        return;
+        return None;
     }
+    let span_id = random_hex_8();
     let tracer = GLOBAL_COMMAND_TRACER.get_or_init(|| OtlpTracer::from_env("praxis-node"));
     if let Some(tx) = &tracer.tx {
-        let _ = tx.try_send(SpanRecord {
-            trace_id: trace_id.to_string(),
-            span_id: random_hex_8(),
-            parent_span_id: parent_span_id.map(ToString::to_string),
-            name: name.to_string(),
-            method: "COMMAND".to_string(),
-            path: path.to_string(),
-            status_code: if ok { 200 } else { 500 },
-            tenant_id: None,
-            start_ns,
-            end_ns,
-        });
+        if tx
+            .try_send(SpanRecord {
+                trace_id: trace_id.to_string(),
+                span_id: span_id.clone(),
+                parent_span_id: parent_span_id.map(ToString::to_string),
+                name: name.to_string(),
+                method: "COMMAND".to_string(),
+                path: path.to_string(),
+                status_code: if ok { 200 } else { 500 },
+                tenant_id: tenant_id.filter(|s| !s.is_empty()).map(ToString::to_string),
+                start_ns,
+                end_ns,
+            })
+            .is_err()
+        {
+            let dropped = DROPPED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped % 100 == 0 {
+                crate::bizlog::log_biz_event(
+                    "WARN",
+                    "praxis-node",
+                    "otlp.span.dropped",
+                    Some(trace_id),
+                    &[
+                        ("span_name", serde_json::json!(name)),
+                        ("dropped_total", serde_json::json!(dropped)),
+                        ("reason", serde_json::json!("exporter_queue_full")),
+                    ],
+                );
+            }
+        }
     }
+    Some(span_id)
 }
 use tokio::{
     io::AsyncWriteExt,
