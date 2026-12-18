@@ -52,21 +52,22 @@ pub(crate) fn emit_command_span(
     let Some(tx) = &tracer.tx else {
         return None;
     };
-    if tx
-        .try_send(SpanRecord {
-            trace_id: trace_id.to_string(),
-            span_id: span_id.clone(),
-            parent_span_id: parent_span_id.map(ToString::to_string),
-            name: name.to_string(),
-            method: "COMMAND".to_string(),
-            path: path.to_string(),
-            status_code: if ok { 200 } else { 500 },
-            tenant_id: tenant_id.filter(|s| !s.is_empty()).map(ToString::to_string),
-            start_ns,
-            end_ns,
-        })
-        .is_err()
-    {
+    if let Err(err) = tx.try_send(SpanRecord {
+        trace_id: trace_id.to_string(),
+        span_id: span_id.clone(),
+        parent_span_id: parent_span_id.map(ToString::to_string),
+        name: name.to_string(),
+        method: "COMMAND".to_string(),
+        path: path.to_string(),
+        status_code: if ok { 200 } else { 500 },
+        tenant_id: tenant_id.filter(|s| !s.is_empty()).map(ToString::to_string),
+        start_ns,
+        end_ns,
+    }) {
+        let reason = match err {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => "exporter_queue_full",
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => "exporter_channel_closed",
+        };
         let dropped = DROPPED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
         if dropped == 1 || dropped % 100 == 0 {
             crate::bizlog::log_biz_event(
@@ -77,7 +78,7 @@ pub(crate) fn emit_command_span(
                 &[
                     ("span_name", serde_json::json!(name)),
                     ("dropped_total", serde_json::json!(dropped)),
-                    ("reason", serde_json::json!("exporter_queue_full")),
+                    ("reason", serde_json::json!(reason)),
                 ],
             );
         }
@@ -220,18 +221,38 @@ pub async fn trace_middleware(
     }
 
     if let Some(tx) = &tracer.tx {
-        let _ = tx.try_send(SpanRecord {
-            trace_id,
+        let span_name = format!("{method} {path}");
+        if let Err(err) = tx.try_send(SpanRecord {
+            trace_id: trace_id.clone(),
             span_id,
             parent_span_id,
-            name: format!("{method} {path}"),
+            name: span_name.clone(),
             method,
             path,
             status_code,
             tenant_id,
             start_ns,
             end_ns,
-        });
+        }) {
+            let reason = match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => "exporter_queue_full",
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => "exporter_channel_closed",
+            };
+            let dropped = DROPPED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped % 100 == 0 {
+                crate::bizlog::log_biz_event(
+                    "WARN",
+                    "praxis-node",
+                    "otlp.span.dropped",
+                    Some(&trace_id),
+                    &[
+                        ("span_name", serde_json::json!(span_name)),
+                        ("dropped_total", serde_json::json!(dropped)),
+                        ("reason", serde_json::json!(reason)),
+                    ],
+                );
+            }
+        }
     }
 
     resp
@@ -346,22 +367,33 @@ async fn post_otlp_json(host_port: &str, base_path: &str, body: &str) -> std::io
     tokio::time::timeout(Duration::from_secs(2), stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp write timeout"))??;
-    let mut buf = [0u8; 256];
-    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp read timeout"))??;
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let remaining = 65536usize.saturating_sub(raw.len());
+            if remaining == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
     let _ = stream.shutdown().await;
-    if n == 0 {
+    read_res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp read timeout"))??;
+    if raw.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "otlp empty response",
         ));
     }
-    let header_line = std::str::from_utf8(&buf[..n])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
+    let text = std::str::from_utf8(&raw).unwrap_or("");
+    let header_line = text.lines().next().unwrap_or("");
     let status = header_line
         .split_whitespace()
         .nth(1)
@@ -372,6 +404,21 @@ async fn post_otlp_json(host_port: &str, base_path: &str, body: &str) -> std::io
             std::io::ErrorKind::Other,
             format!("otlp collector http status {status}"),
         ));
+    }
+    if let Some((_, resp_body)) = text.split_once("\r\n\r\n") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(resp_body.trim()) {
+            let rejected = val
+                .get("partialSuccess")
+                .and_then(|ps| ps.get("rejectedSpans"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+                .unwrap_or(0);
+            if rejected > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("otlp partial_success rejected_spans={rejected}"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -415,5 +462,120 @@ mod tests {
         assert!(encoded.contains(r#""service.name","value":{"stringValue":"praxis-llm-guard"}"#));
         assert!(encoded.contains(r#""parentSpanId":"00f067aa0ba902b7""#));
         assert!(encoded.contains(r#""status":{"code":2}"#));
+    }
+
+    #[tokio::test]
+    async fn post_otlp_json_distinguishes_fragmented_empty_error_and_partial_success() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        async fn serve_once(chunks: Vec<&'static [u8]>, delay_ms: u64) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    for (i, c) in chunks.iter().enumerate() {
+                        if i > 0 && delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        let _ = sock.write_all(c).await;
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            });
+            addr
+        }
+
+        // 1. Fragmented HTTP 200 OK
+        let addr_ok = serve_once(
+            vec![b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", b"{}"],
+            20,
+        )
+        .await;
+        assert!(post_otlp_json(&addr_ok, "", "{}").await.is_ok());
+
+        // 2. Empty response -> UnexpectedEof
+        let addr_empty = serve_once(vec![], 0).await;
+        let err = post_otlp_json(&addr_empty, "", "{}").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 3. HTTP 429 & 503 -> Err
+        let addr_429 = serve_once(vec![b"HTTP/1.1 429 Too Many Requests\r\n\r\n"], 0).await;
+        assert!(post_otlp_json(&addr_429, "", "{}").await.unwrap_err().to_string().contains("429"));
+
+        let addr_503 = serve_once(vec![b"HTTP/1.1 503 Service Unavailable\r\n\r\n"], 0).await;
+        assert!(post_otlp_json(&addr_503, "", "{}").await.unwrap_err().to_string().contains("503"));
+
+        // 4. HTTP 200 with partialSuccess.rejectedSpans > 0 -> Err
+        let body = br#"{"partialSuccess":{"rejectedSpans":"2"}}"#;
+        let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ps = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let err_ps = post_otlp_json(&addr_ps, "", "{}").await.unwrap_err();
+        assert!(err_ps.to_string().contains("rejected_spans=2"));
+    }
+
+    #[tokio::test]
+    async fn try_send_full_and_closed_increment_dropped_counter() {
+        use axum::{routing::get, Router};
+        use tower::ServiceExt;
+
+        // Full channel
+        let (tx_full, _rx_full) = mpsc::channel::<SpanRecord>(1);
+        tx_full
+            .try_send(SpanRecord {
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+                span_id: "1122334455667788".into(),
+                parent_span_id: None,
+                name: "fill".into(),
+                method: "GET".into(),
+                path: "/fill".into(),
+                status_code: 200,
+                tenant_id: None,
+                start_ns: 1,
+                end_ns: 2,
+            })
+            .unwrap();
+        let tracer_full = OtlpTracer {
+            service_name: Arc::new("praxis-node".into()),
+            tx: Some(tx_full),
+        };
+        let app_full = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(tracer_full, trace_middleware));
+        let before_full = dropped_span_count();
+        let _ = app_full
+            .oneshot(Request::builder().uri("/probe").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dropped_span_count(), before_full + 1);
+
+        // Closed channel
+        let (tx_closed, rx_closed) = mpsc::channel::<SpanRecord>(1);
+        drop(rx_closed);
+        let tracer_closed = OtlpTracer {
+            service_name: Arc::new("praxis-node".into()),
+            tx: Some(tx_closed),
+        };
+        let app_closed = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(tracer_closed, trace_middleware));
+        let before_closed = dropped_span_count();
+        let _ = app_closed
+            .oneshot(Request::builder().uri("/probe").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dropped_span_count(), before_closed + 1);
     }
 }

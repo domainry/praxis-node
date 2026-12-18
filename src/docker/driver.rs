@@ -905,11 +905,13 @@ impl RuntimeDriver for DockerRuntimeDriver {
         let start_ns = crate::otlp_trace::now_unix_nanos_public();
         let extract_tenant = |owner_key: &str| -> Option<String> {
             let trimmed = owner_key.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.split(':').next().unwrap_or(trimmed).to_string())
+            if trimmed.is_empty() || trimmed.starts_with("owner_") {
+                return None;
             }
+            trimmed
+                .split_once(':')
+                .map(|(tenant, _)| tenant.trim().to_string())
+                .filter(|t| !t.is_empty() && !t.starts_with("owner_"))
         };
         let (command_id, runtime_id, command_tp, tenant_id) = match &command {
             RuntimeLifecycleCommand::Create(c) => (c.command_id.0.clone(), c.lease.runtime_id.0.clone(), c.traceparent.clone(), extract_tenant(&c.lease.runtime_owner_key.0)),
@@ -1012,7 +1014,8 @@ impl RuntimeDriver for DockerRuntimeDriver {
                         ("runtime_id", serde_json::json!(runtime_id)),
                         ("command", serde_json::json!(kind)),
                         ("stage", serde_json::json!(kind)),
-                        ("error_code", serde_json::json!(err.to_string())),
+                        ("error_code", serde_json::json!(classify_command_error_code(err))),
+                        ("error_detail", serde_json::json!(err.to_string())),
                         ("duration_ms", serde_json::json!(duration_ms)),
                     ],
                 );
@@ -1038,11 +1041,13 @@ impl RuntimeDriver for DockerRuntimeDriver {
         let start_ns = crate::otlp_trace::now_unix_nanos_public();
         let extract_tenant = |owner_key: &str| -> Option<String> {
             let trimmed = owner_key.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.split(':').next().unwrap_or(trimmed).to_string())
+            if trimmed.is_empty() || trimmed.starts_with("owner_") {
+                return None;
             }
+            trimmed
+                .split_once(':')
+                .map(|(tenant, _)| tenant.trim().to_string())
+                .filter(|t| !t.is_empty() && !t.starts_with("owner_"))
         };
         let (command_id, command_tp, tenant_id) = match &command {
             SnapshotCommand::Create(c) => (
@@ -1132,7 +1137,8 @@ impl RuntimeDriver for DockerRuntimeDriver {
                         ("command_id", serde_json::json!(command_id)),
                         ("action", serde_json::json!(action)),
                         ("stage", serde_json::json!(action)),
-                        ("error_code", serde_json::json!(err.to_string())),
+                        ("error_code", serde_json::json!(classify_command_error_code(err))),
+                        ("error_detail", serde_json::json!(err.to_string())),
                         ("duration_ms", serde_json::json!(duration_ms)),
                     ],
                 );
@@ -1405,5 +1411,59 @@ fn output(stored: &StoredRuntime) -> RuntimeCommandOutput {
     RuntimeCommandOutput {
         runtime: stored.runtime.clone(),
         endpoint: stored.endpoint.clone(),
+    }
+}
+
+fn classify_command_error_code(err: &anyhow::Error) -> &'static str {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("does not exist") || msg.contains("not found") {
+        if msg.contains("snapshot") {
+            "snapshot_not_found"
+        } else {
+            "runtime_not_found"
+        }
+    } else if msg.contains("docker") || msg.contains("container runtime") {
+        "container_runtime_error"
+    } else if msg.contains("lease") || msg.contains("fencing") || msg.contains("owner") {
+        "lease_rejected"
+    } else if msg.contains("timeout") || msg.contains("timed out") {
+        "command_timeout"
+    } else if msg.contains("permission") || msg.contains("denied") || msg.contains("unauthorized") {
+        "permission_denied"
+    } else {
+        "command_failed"
+    }
+}
+
+#[cfg(test)]
+mod driver_observability_tests {
+    use super::*;
+
+    #[test]
+    fn classify_error_code_strips_dynamic_ids() {
+        let e = anyhow::anyhow!("Runtime runtime_76267e9082b37d0c43a3a432abfae5606f90 does not exist");
+        assert_eq!(classify_command_error_code(&e), "runtime_not_found");
+        let s = anyhow::anyhow!("Snapshot snap_123 not found");
+        assert_eq!(classify_command_error_code(&s), "snapshot_not_found");
+        let d = anyhow::anyhow!("Docker daemon is unavailable");
+        assert_eq!(classify_command_error_code(&d), "container_runtime_error");
+    }
+
+    #[test]
+    fn owner_key_is_never_misattributed_as_tenant() {
+        let extract_tenant = |owner_key: &str| -> Option<String> {
+            let trimmed = owner_key.trim();
+            if trimmed.is_empty() || trimmed.starts_with("owner_") {
+                return None;
+            }
+            trimmed
+                .split_once(':')
+                .map(|(tenant, _)| tenant.trim().to_string())
+                .filter(|t| !t.is_empty() && !t.starts_with("owner_"))
+        };
+        assert_eq!(extract_tenant("owner_11ff0de73e13abbee84c858cd7d5a4af5567"), None);
+        assert_eq!(extract_tenant("owner_abc:usr_1"), None);
+        assert_eq!(extract_tenant("tenant-default:usr_1"), Some("tenant-default".to_string()));
+        assert_eq!(extract_tenant(""), None);
     }
 }
