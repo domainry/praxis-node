@@ -1437,6 +1437,7 @@ dependencies = [
 [[package]]
 name = "praxis-protocol"
 version = "9.6.0"
+source = "git+https://github.com/domainry/praxis-protocol?rev=787c634fa15079b3897ede417a88dcf97c2b138b#787c634fa15079b3897ede417a88dcf97c2b138b"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.13.0",
