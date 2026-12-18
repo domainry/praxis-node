@@ -386,14 +386,59 @@ async fn post_otlp_json(host_port: &str, base_path: &str, body: &str) -> std::io
     .await;
     let _ = stream.shutdown().await;
     read_res.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "otlp read timeout"))??;
+    parse_otlp_http_response(&raw)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "otlp malformed chunked size line",
+            ));
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf]).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "otlp non-utf8 chunk size")
+        })?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "otlp invalid chunk size")
+        })?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if pos + chunk_len + 2 > raw.len() || &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n"
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "otlp truncated chunked body",
+            ));
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+}
+
+fn parse_otlp_http_response(raw: &[u8]) -> std::io::Result<()> {
     if raw.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "otlp empty response",
         ));
     }
-    let text = std::str::from_utf8(&raw).unwrap_or("");
-    let header_line = text.lines().next().unwrap_or("");
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "otlp missing http header terminator",
+        ));
+    };
+    let header_text = std::str::from_utf8(&raw[..hdr_end]).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "otlp non-utf8 http header")
+    })?;
+    let header_line = header_text.lines().next().unwrap_or("");
     let status = header_line
         .split_whitespace()
         .nth(1)
@@ -405,19 +450,46 @@ async fn post_otlp_json(host_port: &str, base_path: &str, body: &str) -> std::io
             format!("otlp collector http status {status}"),
         ));
     }
-    if let Some((_, resp_body)) = text.split_once("\r\n\r\n") {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(resp_body.trim()) {
-            let rejected = val
-                .get("partialSuccess")
-                .and_then(|ps| ps.get("rejectedSpans"))
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
-                .unwrap_or(0);
-            if rejected > 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("otlp partial_success rejected_spans={rejected}"),
-                ));
-            }
+    let is_chunked = header_text.lines().skip(1).any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let raw_body = &raw[hdr_end + 4..];
+    let decoded_buf;
+    let body_bytes = if is_chunked {
+        decoded_buf = decode_chunked_body(raw_body)?;
+        &decoded_buf[..]
+    } else {
+        raw_body
+    };
+    let body_str = std::str::from_utf8(body_bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "otlp non-utf8 response body")
+    })?;
+    let trimmed = body_str.trim();
+    if !trimmed.is_empty() {
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("otlp invalid json response: {e}"),
+            )
+        })?;
+        let rejected = val
+            .get("partialSuccess")
+            .and_then(|ps| ps.get("rejectedSpans"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        if rejected > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("otlp partial_success rejected_spans={rejected}"),
+            ));
         }
     }
     Ok(())
@@ -426,6 +498,17 @@ async fn post_otlp_json(host_port: &str, base_path: &str, body: &str) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_otlp_http_response_including_chunked_and_errors() {
+        assert!(parse_otlp_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").is_ok());
+        assert!(parse_otlp_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n").is_ok());
+        let chunked_partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n26\r\n{\"partialSuccess\":{\"rejectedSpans\":2}}\r\n0\r\n\r\n";
+        let err = parse_otlp_http_response(chunked_partial).unwrap_err();
+        assert!(err.to_string().contains("rejected_spans=2"), "unexpected err: {err}");
+        assert!(parse_otlp_http_response(b"HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":").is_err());
+        assert!(parse_otlp_http_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{}").is_err());
+    }
 
     #[test]
     fn validates_w3c_traceparent_and_rejects_zeros() {
