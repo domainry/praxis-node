@@ -1049,14 +1049,32 @@ impl RuntimeDriver for DockerRuntimeDriver {
                 .map(|(tenant, _)| tenant.trim().to_string())
                 .filter(|t| !t.is_empty() && !t.starts_with("owner_"))
         };
-        let (command_id, command_tp, tenant_id) = match &command {
+        let (command_id, command_tp, mut tenant_id) = match &command {
             SnapshotCommand::Create(c) => (
                 c.command_id.0.clone(),
                 c.traceparent.clone(),
                 extract_tenant(&c.lease.runtime_owner_key.0),
             ),
-            SnapshotCommand::Delete(c) => (c.command_id.0.clone(), c.traceparent.clone(), None),
-            SnapshotCommand::Inspect(c) => (c.command_id.0.clone(), c.traceparent.clone(), None),
+            SnapshotCommand::Delete(c) => {
+                let tid = self
+                    .store
+                    .snapshot(&c.snapshot_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| extract_tenant(&s.snapshot.runtime_owner_key.0));
+                (c.command_id.0.clone(), c.traceparent.clone(), tid)
+            }
+            SnapshotCommand::Inspect(c) => {
+                let tid = self
+                    .store
+                    .snapshot(&c.snapshot_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| extract_tenant(&s.snapshot.runtime_owner_key.0));
+                (c.command_id.0.clone(), c.traceparent.clone(), tid)
+            }
         };
         let parsed_tp = command_tp
             .as_deref()
@@ -1087,6 +1105,12 @@ impl RuntimeDriver for DockerRuntimeDriver {
             Some(tid) => crate::bizlog::CURRENT_TRACE_ID.scope(tid.clone(), exec_fut).await,
             None => exec_fut.await,
         };
+        if tenant_id.is_none() {
+            tenant_id = result
+                .as_ref()
+                .ok()
+                .and_then(|s| extract_tenant(&s.runtime_owner_key.0));
+        }
         let end_ns = crate::otlp_trace::now_unix_nanos_public();
         let emitted_span_id = if let Some(tid) = trace_id.as_deref() {
             if state_changing || result.is_err() {
