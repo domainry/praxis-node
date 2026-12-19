@@ -11,8 +11,8 @@ use super::{
     NETWORK_INTER_CONTAINER_OPTION, RUNTIME_ADMISSION_TRUST_BUNDLE_PATH, RUNTIME_DNS_OPTION,
     RUNTIME_DNS_SEARCH, RUNTIME_DNS_SERVER, RUNTIME_HOME_PATH, RUNTIME_ID_LABEL,
     RUNTIME_NETWORK_POLICY_REVISION, RUNTIME_OWNER_LABEL, RUNTIME_PORT, RUNTIME_PRIVATE_STATE_PATH,
-    RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_STATE_PATH,
-    RUNTIME_UID_GID, RUNTIME_WORKSPACES_PATH,
+    RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_STATE_PATH, RUNTIME_UID_GID,
+    RUNTIME_WORKSPACES_PATH,
 };
 use anyhow::{Context, Result, ensure};
 use praxis_protocol::{RuntimeId, RuntimeIdentityBootstrap, RuntimeResources, RuntimeSpec};
@@ -283,7 +283,7 @@ pub(super) fn validate_runtime_bind_address(address: IpAddr) -> Result<()> {
 pub(super) fn validate_runtime_network(
     raw: &str,
     expected: &RuntimeNetworkExpectation<'_>,
-) -> Result<()> {
+) -> Result<DockerNetworkInspection> {
     let inspected = validate_runtime_network_topology(raw, expected)?;
     ensure!(
         expected
@@ -297,12 +297,38 @@ pub(super) fn validate_runtime_network(
                 .is_none_or(|broker| inspected.has_container(broker)),
         "Runtime network is missing a configured development service"
     );
-    Ok(())
+    Ok(inspected)
 }
 
 pub(super) fn validate_runtime_network_topology(
     raw: &str,
     expected: &RuntimeNetworkExpectation<'_>,
+) -> Result<DockerNetworkInspection> {
+    inspect_owned_bridge(raw, expected, false)
+}
+
+// A previous delete may already have disconnected any subset of peers.
+// Never use this weaker liveness requirement to authorize traffic.
+pub(super) fn validate_network_removal(
+    raw: &str,
+    expected: &RuntimeNetworkExpectation<'_>,
+) -> Result<DockerNetworkInspection> {
+    let bridge = inspect_owned_bridge(raw, expected, true)?;
+    ensure!(
+        valid_docker_resource_id(bridge.id()),
+        "Invalid Runtime network ID"
+    );
+    ensure!(
+        !bridge.has_container(expected.container_name()),
+        "Runtime is still attached"
+    );
+    Ok(bridge)
+}
+
+fn inspect_owned_bridge(
+    raw: &str,
+    expected: &RuntimeNetworkExpectation<'_>,
+    removing: bool,
 ) -> Result<DockerNetworkInspection> {
     let inspected = DockerNetworkInspection::parse(raw, "Runtime network inspection is invalid")?;
     ensure!(
@@ -358,8 +384,8 @@ pub(super) fn validate_runtime_network_topology(
         + usize::from(expected.development_gateway_container().is_some())
         + usize::from(expected.development_git_broker_container().is_some());
     ensure!(
-        (1..=expected_peer_limit).contains(&inspected.containers().len())
-            && inspected.has_container(EGRESS_BROKER_CONTAINER)
+        inspected.containers().len() <= expected_peer_limit
+            && (removing || inspected.has_container(EGRESS_BROKER_CONTAINER))
             && inspected.containers().values().all(|container| {
                 let name = container.name();
                 name == expected.container_name()
@@ -623,8 +649,9 @@ fn has_expected_security_options(security_options: &[String]) -> bool {
             option == "no-new-privileges:true" || option == "no-new-privileges=true"
         }
     }) && security_options.iter().any(|option| option == &seccomp)
-        && security_options.iter().all(|o| !o.contains("unconfined")
-            && (!o.starts_with("seccomp") || o == &seccomp))
+        && security_options
+            .iter()
+            .all(|o| !o.contains("unconfined") && (!o.starts_with("seccomp") || o == &seccomp))
 }
 
 fn has_no_forbidden_host_attachments(host: &DockerContainerHostConfig) -> bool {
@@ -935,12 +962,14 @@ pub(super) fn validate_podman_host(raw: &str) -> Result<()> {
     let host = &info["host"];
     let security = &host["security"];
     ensure!(
-        security["rootless"] == true && security["seccompEnabled"] == true
+        security["rootless"] == true
+            && security["seccompEnabled"] == true
             && security["seccompProfilePath"] == super::PODMAN_SECCOMP_PATH,
         "Rootless Podman with seccomp is required"
     );
     ensure!(
-        host["ociRuntime"]["name"] == "crun" && host["cgroupVersion"] == "v2"
+        host["ociRuntime"]["name"] == "crun"
+            && host["cgroupVersion"] == "v2"
             && host["cgroupManager"] == "systemd",
         "Podman requires crun and systemd cgroup v2"
     );

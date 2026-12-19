@@ -104,26 +104,16 @@ impl DockerRuntimeDriver {
             {
                 continue;
             }
-            self.verify_runtime_network(&stored).await?;
-            grants.push(self.runtime_egress_grant(&stored).await?);
+            // Compose may detach a development peer from a sibling runtime.
+            // Use the same verified snapshot for both membership and source IP.
+            let inspected = self.reconcile_runtime_network(&stored).await?;
+            let source = inspected.container_ipv4(&stored.container_name)?;
+            grants.push(RuntimeEgressGrant::new(
+                &stored.runtime.runtime_id.0,
+                source,
+            )?);
         }
         self.runtime_egress.policy().replace(&grants)
-    }
-
-    async fn runtime_egress_grant(&self, stored: &StoredRuntime) -> Result<RuntimeEgressGrant> {
-        let network_name = runtime_network_name(&stored.runtime.runtime_id)?;
-        let raw = docker(&[
-            "network",
-            "inspect",
-            "--format",
-            "{{json .}}",
-            &network_name,
-        ])
-        .await?;
-        let inspected =
-            DockerNetworkInspection::parse(&raw, "Runtime network inspection is invalid")?;
-        let source = inspected.container_ipv4(&stored.container_name)?;
-        RuntimeEgressGrant::new(&stored.runtime.runtime_id.0, source)
     }
 
     pub(super) async fn ensure_runtime_volume(&self, stored: &StoredRuntime) -> Result<()> {
@@ -300,7 +290,7 @@ impl DockerRuntimeDriver {
             self.connect_development_service(service, &inspected)
                 .await?;
         }
-        self.verify_runtime_network(stored).await
+        self.verify_runtime_network(stored).await.map(|_| ())
     }
 
     async fn connect_development_service(
@@ -339,7 +329,7 @@ impl DockerRuntimeDriver {
         Ok(true)
     }
 
-    fn network_expectation<'a>(
+    pub(super) fn network_expectation<'a>(
         &'a self,
         stored: &'a StoredRuntime,
         network_name: &'a str,
@@ -356,13 +346,19 @@ impl DockerRuntimeDriver {
         .with_development_git_broker_container(self.development_git_broker_container.as_deref())
     }
 
-    pub(super) async fn verify_runtime_network(&self, stored: &StoredRuntime) -> Result<()> {
+    pub(super) async fn verify_runtime_network(
+        &self,
+        stored: &StoredRuntime,
+    ) -> Result<DockerNetworkInspection> {
         let name = runtime_network_name(&stored.runtime.runtime_id)?;
         let raw = docker(&["network", "inspect", "--format", "{{json .}}", &name]).await?;
         validate_runtime_network(&raw, &self.network_expectation(stored, &name))
     }
 
-    async fn reconcile_runtime_network(&self, stored: &StoredRuntime) -> Result<()> {
+    async fn reconcile_runtime_network(
+        &self,
+        stored: &StoredRuntime,
+    ) -> Result<DockerNetworkInspection> {
         let name = runtime_network_name(&stored.runtime.runtime_id)?;
         let raw = docker(&["network", "inspect", "--format", "{{json .}}", &name]).await?;
         let expected = self.network_expectation(stored, &name);
@@ -380,9 +376,9 @@ impl DockerRuntimeDriver {
             }
         }
         if changed {
-            self.verify_runtime_network(stored).await?;
+            return self.verify_runtime_network(stored).await;
         }
-        Ok(())
+        Ok(inspected)
     }
 
     pub(super) async fn runtime_egress_proxy_url(&self, stored: &StoredRuntime) -> Result<String> {
@@ -469,7 +465,7 @@ impl DockerRuntimeDriver {
                 self.verify_runtime_container_security(stored),
             )?;
             check = "network_topology";
-            self.reconcile_runtime_network(stored).await
+            self.reconcile_runtime_network(stored).await.map(|_| ())
         }
         .await;
         self.monitoring

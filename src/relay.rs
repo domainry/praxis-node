@@ -318,22 +318,8 @@ async fn run_tunnel(
 ) -> Result<()> {
     let lifetime = expires_at.saturating_sub(unix_millis());
     ensure!(lifetime > 0, "Relay command expired before connection");
-    tokio::time::timeout(
-        std::time::Duration::from_millis(lifetime as u64),
-        connect_and_serve(endpoint, proof_target, &connection_ticket, scope, services),
-    )
-    .await
-    .context("Relay tunnel credential expired")??;
-    Ok(())
-}
-
-async fn connect_and_serve(
-    endpoint: String,
-    proof_target: String,
-    connection_ticket: &str,
-    scope: RelayRouteScope,
-    services: RelayTunnelServices,
-) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(lifetime as u64);
+    let connection_ticket = connection_ticket.as_str();
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert(
         header::AUTHORIZATION,
@@ -357,12 +343,29 @@ async fn connect_and_serve(
         .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
     let started_at = Instant::now();
-    let connected = tokio_tungstenite::connect_async_with_config(request, Some(config), true).await;
+    let connected = tokio::time::timeout_at(
+        deadline,
+        tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+    )
+    .await
+    .context("Relay ticket expired during handshake")?;
     services
         .monitoring
         .record_dependency(DependencyKind::Relay, connected.is_ok(), started_at);
     let (socket, _) = connected.context("connect Relay tunnel")?;
-    serve(socket, scope, services.access, services.driver).await
+    // Only expiry after a successful handshake is a normal credential rotation.
+    match tokio::time::timeout_at(
+        deadline,
+        serve(socket, scope, services.access, services.driver),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::debug!("Relay tunnel credential expired");
+            Ok(())
+        }
+    }
 }
 
 async fn serve<S>(
@@ -449,7 +452,7 @@ where
                 let scope = scope.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if proxy_http(
+                    if let Err(error) = proxy_http(
                         access,
                         driver,
                         checks,
@@ -461,8 +464,9 @@ where
                         cancel_receiver,
                     )
                     .await
-                    .is_err()
                     {
+                        // Do not expose request data or grant validation details to Relay.
+                        tracing::warn!(stage = failure_stage(&error), "Relay request failed");
                         let _ = outgoing
                             .send(RelayTunnelMessage::HttpResponseError {
                                 request_id: request_id.clone(),
@@ -520,6 +524,22 @@ impl EndpointChecks {
     }
 }
 
+#[derive(Debug)]
+struct RelayStage(&'static str);
+
+impl std::fmt::Display for RelayStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+// Never format the underlying error: it may include URLs, headers or payloads.
+fn failure_stage(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<RelayStage>()
+        .map_or("other", |stage| stage.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proxy_http(
     access: Arc<AccessRegistry>,
@@ -539,16 +559,17 @@ async fn proxy_http(
         sealed.len() <= MAX_HTTP_BODY_BYTES + 4096,
         "Relay request payload is too large"
     );
-    let (candidate, frame_key, plaintext) = open_with_candidates(
-        access.candidates(scope).await,
-        scope,
-        CLIENT_HTTP_DIRECTION,
-        0,
-        &sealed,
-    )?;
-    let request: HttpEnvelope = serde_json::from_slice(&plaintext)?;
-    validate_http_envelope(&request)?;
-    authorize_workspace(&candidate, &request)?;
+    let candidates = access.candidates(scope).await;
+    if candidates.is_empty() {
+        bail!(RelayStage("no_active_grant"));
+    }
+    let (candidate, frame_key, plaintext) =
+        open_with_candidates(candidates, scope, CLIENT_HTTP_DIRECTION, 0, &sealed)
+            .context(RelayStage("frame_authentication"))?;
+    let request: HttpEnvelope =
+        serde_json::from_slice(&plaintext).context(RelayStage("request_format"))?;
+    validate_http_envelope(&request).context(RelayStage("request_format"))?;
+    authorize_workspace(&candidate, &request).context(RelayStage("workspace_grant"))?;
     let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
     ensure!(
         matches!(
@@ -560,9 +581,13 @@ async fn proxy_http(
         ),
         "Relay HTTP method is not allowed"
     );
-    let endpoint = checks.resolve(driver.control_endpoint(runtime_id)).await?;
+    let endpoint = checks
+        .resolve(driver.control_endpoint(runtime_id))
+        .await
+        .context(RelayStage("runtime_endpoint"))?;
     let base = reqwest::Url::parse(&endpoint).context("Runtime Control endpoint is invalid")?;
-    network_policy::validate_private_endpoint(&base)?;
+    network_policy::validate_private_endpoint(&base)
+        .context(RelayStage("runtime_network_policy"))?;
     let target = base.join(&request.path)?;
     ensure!(
         target.origin() == base.origin(),
@@ -588,7 +613,7 @@ async fn proxy_http(
     }
     let mut response = tokio::select! {
         _ = &mut cancel => return Ok(()),
-        response = outbound.send() => response?,
+        response = outbound.send() => response.context(RelayStage("runtime_connect"))?,
     };
     let status = response.status().as_u16();
     let content_type = response
@@ -614,7 +639,7 @@ async fn proxy_http(
                 outgoing.send(RelayTunnelMessage::HttpResponseEnd { request_id: request_id.to_owned() }).await?;
                 return Ok(());
             }
-            chunk = response.chunk() => chunk?,
+            chunk = response.chunk() => chunk.context(RelayStage("runtime_stream"))?,
         };
         let Some(chunk) = chunk else {
             outgoing
@@ -1029,6 +1054,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ticket_expiry_is_normal_only_after_websocket_handshake() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("praxis-relay-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir)?;
+        let identity = NodeSigningIdentity::load(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let identity = Arc::new(identity?);
+        for handshake in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let services = RelayTunnelServices {
+                access: Arc::default(),
+                driver: Arc::new(TestDriver(String::new())),
+                identity: identity.clone(),
+                monitoring: Arc::new(NodeMonitoring::new(true)),
+            };
+            let client = run_tunnel(
+                format!("ws://{addr}/tunnel"),
+                format!("http://{addr}/tunnel"),
+                Zeroizing::new("test-ticket".into()),
+                unix_millis() + 500,
+                test_scope(),
+                services,
+            );
+            let peer = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                if handshake {
+                    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    assert!(!matches!(ws.next().await, Some(Ok(_))));
+                } else {
+                    use tokio::io::AsyncReadExt;
+                    let mut socket = socket;
+                    let mut request = Vec::new();
+                    socket.read_to_end(&mut request).await.unwrap();
+                    assert!(!request.is_empty());
+                }
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(client, peer)
+            })
+            .await?;
+            if handshake {
+                result?;
+            } else {
+                assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn encrypted_relay_forwards_only_workspace_access() -> Result<()> {
         let (parent, grant) = grant_fixture();
         let expected = grant.token.clone();
@@ -1054,11 +1129,15 @@ mod tests {
             .await;
         let key = praxis_protocol::derive_relay_frame_key(&parent, &scope).unwrap();
         let (tx, mut rx) = mpsc::channel(8);
-        for (path, frame_key, ok) in [
-            ("one", &key, true),
-            ("two", &key, false),
-            ("one", &parent.token, false),
+        for (path, frame_key, failure) in [
+            ("one", &key, None),
+            ("two", &key, Some("workspace_grant")),
+            ("one", &parent.token, Some("frame_authentication")),
+            ("one", &key, Some("no_active_grant")),
         ] {
+            if failure == Some("no_active_grant") {
+                registry.replace(std::iter::empty()).await;
+            }
             let data = serde_json::to_vec(&serde_json::json!({
                 "access":grant, "method":"GET","path":format!("/praxis/v1/workspaces/{path}/events?limit=1")
             }))?;
@@ -1076,8 +1155,9 @@ mod tests {
                 stop,
             )
             .await;
-            if !ok {
-                assert!(result.is_err() && rx.is_empty());
+            if let Some(stage) = failure {
+                assert_eq!(failure_stage(&result.unwrap_err()), stage);
+                assert!(rx.is_empty());
                 continue;
             }
             result?;

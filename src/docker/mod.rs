@@ -1,13 +1,13 @@
-#[cfg(target_os = "linux")]
-mod member_session;
-#[cfg(target_os = "linux")]
-mod member_space;
 mod cli;
 mod config;
 mod driver;
 pub mod image_store;
 mod inspect;
 mod isolation;
+#[cfg(target_os = "linux")]
+mod member_session;
+#[cfg(target_os = "linux")]
+mod member_space;
 mod plans;
 mod snapshot;
 mod validation;
@@ -168,9 +168,5 @@ impl DevelopmentService {
             Self::Gateway => "Development Gateway container is unavailable",
             Self::GitBroker => "Development Git Broker container is unavailable",
         }
-    }
-
-    fn ignore_disconnect_error(self) -> bool {
-        matches!(self, Self::Identity)
     }
 }

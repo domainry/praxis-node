@@ -567,23 +567,57 @@ fn configured_development_services_are_the_only_additional_runtime_network_peers
         "Options":{"com.docker.network.bridge.enable_icc":"true","com.docker.network.bridge.host_binding_ipv4":"127.0.0.1","com.docker.network.bridge.name":"prxrt-fb13a725a"},
         "Containers":{
             "broker-id":{"Name":"praxis-runtime-egress"},
-            "container-id":{"Name":"praxis-runtime-runtime-test"},
+            "container-id":{"Name":"praxis-runtime-runtime-test","IPv4Address":"172.19.0.8/24"},
             "gateway-id":{"Name":"praxis-model-development"}
         }
     }"#;
-    let validate = |raw: &str| {
-        let expectation = RuntimeNetworkExpectation::new(
-            "praxis-network-runtime-test",
-            "owner-test",
-            "runtime-test",
-            "127.0.0.1".parse().unwrap(),
-            "praxis-runtime-runtime-test",
-        )
-        .with_development_gateway_container(Some("praxis-model-development"));
-        validate_runtime_network(raw, &expectation)
-    };
-    validate(valid).unwrap();
-    assert!(validate(&valid.replace("praxis-model-development", "attacker-container")).is_err());
+    let expectation = RuntimeNetworkExpectation::new(
+        "praxis-network-runtime-test",
+        "owner-test",
+        "runtime-test",
+        "127.0.0.1".parse().unwrap(),
+        "praxis-runtime-runtime-test",
+    )
+    .with_development_gateway_container(Some("praxis-model-development"));
+    let verified = validate_runtime_network(valid, &expectation).unwrap();
+    assert_eq!(
+        verified
+            .container_ipv4("praxis-runtime-runtime-test")
+            .unwrap()
+            .to_string(),
+        "172.19.0.8"
+    );
+
+    // A detached Compose service can be reconnected, but no grant can be
+    // published until full validation succeeds. Foreign peers forbid repair.
+    let mut missing: serde_json::Value = serde_json::from_str(valid).unwrap();
+    missing["Containers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("gateway-id");
+    let missing = missing.to_string();
+    let topology = super::validation::validate_runtime_network_topology;
+    let repairable = topology(&missing, &expectation).unwrap();
+    assert!(!repairable.has_container("praxis-model-development"));
+    assert!(validate_runtime_network(&missing, &expectation).is_err());
+    let foreign = valid.replace("praxis-model-development", "attacker-container");
+    let removal = super::validation::validate_network_removal;
+    let mut detached: serde_json::Value = serde_json::from_str(&missing).unwrap();
+    assert!(removal(&missing, &expectation).is_err());
+    detached["Containers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("container-id");
+    assert!(removal(&detached.to_string(), &expectation).is_ok());
+    detached["Containers"] = serde_json::json!({});
+    let empty = detached.to_string();
+    assert!(removal(&empty, &expectation).is_ok());
+    assert!(topology(&empty, &expectation).is_err());
+    assert!(removal(&empty.replace("owner-test", "other-owner"), &expectation).is_err());
+    detached["Containers"]["other"] = serde_json::json!({"Name":"unknown"});
+    assert!(removal(&detached.to_string(), &expectation).is_err());
+    assert!(topology(&foreign, &expectation).is_err());
+    assert!(validate_runtime_network(&foreign, &expectation).is_err());
     let expectation_without_dev = RuntimeNetworkExpectation::new(
         "praxis-network-runtime-test",
         "owner-test",
@@ -1005,9 +1039,15 @@ fn podman_host_requires_rootless_seccomp_crun_and_delegation() {
     });
     let check = |v: &serde_json::Value| super::validation::validate_podman_host(&v.to_string());
     check(&info).unwrap();
-    for field in ["/host/security/seccompProfilePath", "/host/security/rootless", "/host/security/seccompEnabled",
-                  "/host/ociRuntime/name", "/host/cgroupVersion",
-                  "/host/cgroupManager", "/host/cgroupControllers/3"] {
+    for field in [
+        "/host/security/seccompProfilePath",
+        "/host/security/rootless",
+        "/host/security/seccompEnabled",
+        "/host/ociRuntime/name",
+        "/host/cgroupVersion",
+        "/host/cgroupManager",
+        "/host/cgroupControllers/3",
+    ] {
         let mut changed = info.clone();
         *changed.pointer_mut(field).unwrap() = serde_json::Value::Null;
         assert!(check(&changed).is_err(), "{field}");
